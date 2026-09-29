@@ -1,0 +1,22 @@
+training:
+  # May be a CSV file or a directory containing UNSW-NB15 CSV files.
+  data_path: /absolute/path/to/UNSW-NB15
+  output_path: detection/detectors/L2RMLP/model/l2r_mlp.pkl
+
+  service_column: service
+  attack_label_column: label
+  output_labels: [ftp, smtp, http, ssh]
+
+  n_features: 10
+  test_size: 0.2
+  random_seed: 42
+  rfe_estimators: 100
+
+  epochs: 100
+  batch_size: 256
+  learning_rate: 0.01
+  l2_lambda: 0.0001
+  optimizer: sgd
+  threshold: 0.5
+  device: auto
+
