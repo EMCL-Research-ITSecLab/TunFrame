@@ -61,6 +61,12 @@ select { max-width:100%; min-width:0; }
 .card h2 .muted { text-transform:none; letter-spacing:0; }
 .card h3 { margin:12px 0 6px; font-size:12px; font-weight:600; color:var(--ink-2); }
 
+/* run warnings (e.g. a missing pcap) */
+.warn-banner { background:var(--surface); border:1px solid var(--warning); border-left:4px solid var(--warning); border-radius:8px;
+  padding:10px 14px; display:flex; flex-direction:column; gap:4px; overflow-wrap:anywhere; }
+.warn-icon { color:var(--warning); font-weight:700; }
+.warn-ask { font-weight:600; color:var(--warning); }
+
 /* KPI tiles */
 .kpis { display:grid; grid-template-columns:repeat(6, minmax(0,1fr)); gap:12px; }
 @media (max-width: 1100px) { .kpis { grid-template-columns:repeat(3, minmax(0,1fr)); } }

@@ -115,6 +115,7 @@ class RunReport:
             "timing": {},
             "current": None,
             "control": None,
+            "warnings": [],
             "run_info": run_info,
             "complete_config": complete_config,
         }
@@ -132,6 +133,12 @@ class RunReport:
         """Set top-level run.json fields (timing, current, control)."""
         with self._lock:
             self.state.update(fields)
+        self._write()
+
+    def add_warning(self, text: str) -> None:
+        """Record a warning the dashboard shows above the run (e.g. a missing pcap)."""
+        with self._lock:
+            self.state["warnings"].append({"time": datetime.now().isoformat(timespec="seconds"), "text": text})
         self._write()
 
     @property
