@@ -38,8 +38,23 @@ SUMMARY_KEYS = (
     "runtime", "avg_process_time_ms", "processed_lines",
     "fp_domains_per_hour", "allowlist_size", "total_alarms",
 )
+# Per-group and per-name details stay in the window file (configs/); run.json, which the dashboard
+# polls, keeps only their size.
+DETAIL_STATISTICS = ("paxson_groups", "dropped_names")
 # Falsely flagged domains copied into run.json per detector (the full list is in configs/).
 FALSE_POSITIVE_SAMPLE = 10
+
+def _summary_statistics(stats):
+    """``dataset_statistics`` for run.json: detail lists replaced by ``dropped_domains`` and ``paxson_group_count``."""
+    if not isinstance(stats, dict):
+        return stats
+    summary = {k: v for k, v in stats.items() if k not in DETAIL_STATISTICS}
+    if "dropped_names" in stats:
+        summary["dropped_domains"] = len(stats["dropped_names"] or {})
+    if "paxson_groups" in stats:
+        summary["paxson_group_count"] = len(stats["paxson_groups"] or [])
+    return summary
+
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -188,7 +203,7 @@ class RunReport:
             "file": str(Path(file).relative_to(self.dir)),
             "started": started.isoformat(timespec="seconds") if started else None,
             "finished": (finished or datetime.now()).isoformat(timespec="seconds"),
-            "dataset_statistics": dataset_statistics,
+            "dataset_statistics": _summary_statistics(dataset_statistics),
             "dnsexfiltrator_config": dnsexfil_config,
             "wartime_end": wartime_end,
             "detectors": summarize_detectors(results),

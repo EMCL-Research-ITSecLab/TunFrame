@@ -49,6 +49,22 @@ const CONFIG_COLUMNS = [
   {key: "tunnel_queries", label: "Tunnel q.", fmt: v => TF.fmtCompact(v), evasive: "desc"},
   {key: "duration", label: "Window", fmt: v => TF.fmtDuration(v), evasive: "desc", title: "length of the configuration's window"},
 ];
+// Paxson ranking columns: one row per tunnel domain and window (dataset_statistics.paxson_by_domain).
+const PAXSON_COLUMNS = [
+  {key: "I", label: "Paxson bound", fmt: v => TF.fmtBytes(v), meter: true,
+   title: "upper bound on the bytes all queries to this domain in the window can carry (names + types + timing)"},
+  {key: "I_name", label: "Names", fmt: v => TF.fmtBytes(v), title: "part of the bound carried by the query names"},
+  {key: "I_type", label: "Types", fmt: v => TF.fmtBytes(v), title: "part carried by the query types"},
+  {key: "I_time", label: "Timing", fmt: v => TF.fmtBytes(v), title: "part carried by the intervals between queries (10 ms resolution)"},
+  {key: "L", label: "Queries", fmt: v => TF.fmtCompact(v)},
+  {key: "per_query", label: "Per query", fmt: v => `${v.toFixed(1)} B`, title: "bound per query"},
+  {key: "rate_bytes_per_s", label: "Rate", fmt: v => `${TF.fmtBytes(v)}/s`,
+   title: "bound over the time from the first to the last query to this domain"},
+  {key: "active_seconds", label: "Active", fmt: v => TF.fmtDuration(v), title: "first to last query to this domain"},
+  {key: "ratio", label: "Bound / net", fmt: v => `${v.toFixed(2)}×`,
+   title: "DNSExfiltrator windows: Paxson bound of the window over the file bytes that crossed the tunnel (≥ 1 if the bound is correct)"},
+];
+
 // Detector ranking columns: exfiltration volume first, then detection quality.
 const RANK_COLUMNS = [
   {key: "ulv_percent", label: "ULV %", fmt: pct, lower: true, meter: 100},
@@ -84,6 +100,7 @@ const state = {
   // Detectors card: "wartime" / "benign" ranking; null = automatic (benign until a tunnel configuration finished)
   detMode: null, benignSort: {key: "fpr", dir: "asc"},
   configSort: {key: "mean_ulv", dir: "desc"},   // configuration ranking: most exfiltrated first
+  paxsonSort: {key: "I", dir: "desc"},           // Paxson ranking: largest bound first
   showTable: false, lastControlId: null, timer: null,
   followLatest: true,   // switch to a newly started run unless an older run was picked
 };
@@ -713,7 +730,7 @@ function renderBenignRanking() {
 // A benign-only run has no tunnel windows: hide the views that only tunnel traffic fills.
 function renderTunnelCards() {
   const only = isBenignOnly(state.run);
-  for (const id of ["results-card", "heat-card", "configrank-card", "tradeoff-card", "sweeps-card"]) $(id).hidden = only;
+  for (const id of ["results-card", "heat-card", "configrank-card", "paxsonrank-card", "tradeoff-card", "sweeps-card"]) $(id).hidden = only;
 }
 
 // Configuration ranking: which finished tunnel configuration exfiltrated the most data
@@ -760,6 +777,47 @@ function renderConfigRanking() {
     }).join("");
 }
 
+// Paxson bound by domain: every tunnel domain of every finished window, largest bound first.
+function renderPaxsonRanking() {
+  const run = state.run;
+  const groupOf = new Map((run.config_groups || []).map(g => [g.name, g.group]));
+  const rows = [];
+  for (const c of run.configs || []) {
+    const stats = c.dataset_statistics || {};
+    for (const [domain, v] of Object.entries(stats.paxson_by_domain || {})) {
+      rows.push({...v, domain, window: c.name, group: groupOf.get(c.name),
+                 per_query: v.L ? v.I / v.L : null, ratio: stats.paxson_net_ratio ?? null,
+                 one_transfer: stats.paxson_one_transfer});
+    }
+  }
+  if (!rows.length) { $("paxson-rank").innerHTML = '<tr><td class="muted">No Paxson bound yet (computed when a tunnel window finishes)</td></tr>'; return; }
+  const {key, dir} = state.paxsonSort, sortCol = PAXSON_COLUMNS.find(c => c.key === key) || PAXSON_COLUMNS[0];
+  const cmp = (a, b, k, direction) => {
+    const va = a[k], vb = b[k];
+    if (va == null || vb == null) return (va == null) - (vb == null);   // missing values last
+    return direction === "asc" ? va - vb : vb - va;
+  };
+  rows.sort((a, b) => cmp(a, b, sortCol.key, dir) || cmp(a, b, "I", "desc") || a.domain.localeCompare(b.domain));
+  const max = Math.max(...rows.map(r => r.I || 0)) || 1;
+  const head = PAXSON_COLUMNS.map(c => {
+    const active = c.key === sortCol.key, arrow = active ? (dir === "asc" ? " ▲" : " ▼") : "";
+    return `<th aria-sort="${active ? (dir === "asc" ? "ascending" : "descending") : "none"}">
+      <button class="sort" data-psort="${c.key}" title="${TF.esc(c.title || `Sort by ${c.label}`)}">${c.label}${arrow}</button></th>`;
+  }).join("");
+  $("paxson-rank").innerHTML = `<tr><th>#</th><th class="l">Domain</th><th class="l">Window</th>${head}<th class="l">Case</th></tr>`
+    + rows.map((r, i) => {
+      const cells = PAXSON_COLUMNS.map(c => {
+        const v = r[c.key];
+        const meter = c.meter ? `<span class="mini-meter" aria-hidden="true"><i style="width:${Math.min(100, 100 * (v || 0) / max)}%"></i></span>` : "";
+        return `<td class="mono">${show(v, c.fmt)}${meter}</td>`;
+      }).join("");
+      const group = r.group && r.group !== r.window ? ` <span class="muted small">${TF.esc(r.group)}</span>` : "";
+      const clients = r.clients > 1 ? ` <span class="muted small">${r.clients} clients</span>` : "";
+      return `<tr><td>${i + 1}</td><td class="l">${TF.esc(r.domain)}${clients}</td><td class="l">${TF.esc(r.window)}${group}</td>`
+        + `${cells}<td class="l">${TF.esc(r.case || "")}</td></tr>`;
+    }).join("");
+}
+
 function renderLog() {
   const el = $("log");
   const raw = state.log.text[state.log.tab]
@@ -775,7 +833,7 @@ function renderAll() {
   if (!state.run) return;
   renderTop(); renderWarnings(); renderKPIs(); renderTimes(); renderCurrent(); renderTunnelCards();
   renderTraffic(); renderResources(); renderResults(); renderBreakdown();
-  renderHeat(); renderDetectors(); renderConfigRanking(); renderTradeoff(); renderSweeps(); renderRecords();
+  renderHeat(); renderDetectors(); renderConfigRanking(); renderPaxsonRanking(); renderTradeoff(); renderSweeps(); renderRecords();
 }
 
 function renderEmpty() {
@@ -852,6 +910,12 @@ $("config-rank").addEventListener("click", ev => {
   const col = CONFIG_COLUMNS.find(c => c.key === b.dataset.csort), same = state.configSort.key === col.key;
   state.configSort = {key: col.key, dir: same ? (state.configSort.dir === "asc" ? "desc" : "asc") : col.evasive};
   if (state.run) renderConfigRanking();
+});
+$("paxson-rank").addEventListener("click", ev => {
+  const b = ev.target.closest("button[data-psort]"); if (!b) return;
+  const same = state.paxsonSort.key === b.dataset.psort;
+  state.paxsonSort = {key: b.dataset.psort, dir: same ? (state.paxsonSort.dir === "asc" ? "desc" : "asc") : "desc"};
+  if (state.run) renderPaxsonRanking();
 });
 $("det-mode").addEventListener("click", ev => {
   const b = ev.target.closest("button[data-mode]"); if (!b) return;

@@ -15,7 +15,7 @@ results/<name>_<timestamp>/
 └── report.html           # static report with the charts and the tables behind them
 ```
 
-Window files in `configs/` are named after the window: `benign_only.json`, `tunnel_replay.json`, one per DNSExfiltrator configuration (`baseline.json`, `<sweep>_<parameter>_<value>.json`, `<profile>.json`), or `wartime.json` for a run without any tunnel source.
+Window files in `configs/` are named after the window: `benign_only.json`, one per tunnel replay (`tunnel_replay.json` for a single pcap, otherwise the names from `traffic.tunnel.pcaps`, by default `tunnel_replay_<pcap name>.json`), one per DNSExfiltrator configuration (`baseline.json`, `<sweep>_<parameter>_<value>.json`, `<profile>.json`), or `wartime.json` for a run without any tunnel source.
 
 A run that fails or is interrupted after setup still gets `run.json` with status `failed` or `interrupted`; windows that never started are listed with their reason.
 
@@ -30,7 +30,7 @@ Replaced atomically, so the dashboard can read it while the run is going. Main f
 | `phase`, `phase_detail`, `progress` | Current phase (`setup`, `peacetime`, `wartime`, `done`) and progress line |
 | `planned_configs` | All windows in run order |
 | `config_groups` | Group of every window: `Benign-only`, `Tunnel replay`, `Baseline`, the sweep name, or `Profiles`, with the sweep parameter and value |
-| `configs` | One entry per finished window: status, reason, file, start and end, `dataset_statistics`, `wartime_end`, and a per-detector summary (main metrics, `fp_domains_per_hour`, `allowlist_size`, `total_alarms`, up to ten falsely flagged domains) |
+| `configs` | One entry per finished window: status, reason, file, start and end, `dataset_statistics` (without the detail lists `paxson_groups` and `dropped_names`, which stay in the window file; `paxson_group_count` and `dropped_domains` give their size), `wartime_end`, and a per-detector summary (main metrics, `fp_domains_per_hour`, `allowlist_size`, `total_alarms`, up to ten falsely flagged domains) |
 | `current` | The running window: name, index, parameters, log offsets |
 | `warnings` | Warnings shown above the run in the dashboard (e.g. a missing pcap), each with `time` and `text` |
 | `timing` | `wartime_duration`, `peacetime_duration`, `benign_only_duration` in seconds |

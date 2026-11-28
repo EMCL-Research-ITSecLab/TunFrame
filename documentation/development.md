@@ -85,7 +85,7 @@ Optional on the host: `editcap` (Wireshark) to cut the peacetime part off the be
 
 ## Adding a tunneling tool
 
-Pre-recorded tunnel traffic needs no integration: replay it in the tunnel replay window (`traffic.tunnel.replay`, `traffic.tunnel.pcap`, `traffic.tunnel.tunneling_domains`).
+Pre-recorded tunnel traffic needs no integration: replay it in a tunnel replay window (`traffic.tunnel.replay` with `traffic.tunnel.pcaps`, or `traffic.tunnel.pcap` and `traffic.tunnel.tunneling_domains` for a single pcap); several pcaps run in separate windows.
 
 A live tool needs:
 

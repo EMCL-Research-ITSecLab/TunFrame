@@ -182,7 +182,7 @@ c5 = (_rejects([{'name': 'a', 'domains': []}]) and _rejects([{'name': 'a', 'doma
       and _routed == ['tunnel.com', 'other.net', 'third.org'])
 _src_setup = open(os.path.join(ROOT, "main.py")).read()
 c5_gen = ("generate_all_configs(routed_domains," in _src_setup
-          and "if replay_active:\n        replay_domains = normalize_tunneling_domains(" in _src_setup)
+          and "replays = get_tunnel_replays(cfg)" in _src_setup)  # [] unless traffic.tunnel.replay (T1)
 check("C5 DNSExfiltrator domains are routed; tunneling_domains only for the replay", c5 and c5_gen,
       "routed=%s, empty/non-eTLD+1 rejected=%s, BIND gets routed_domains and replay domains are read only for the replay=%s"
       % (_routed, c5, c5_gen))
@@ -636,7 +636,7 @@ _plan = (main.benign_window_duration(_t()), main.tunnel_windows_planned(_t()),
          main.tunnel_windows_planned(_t(traffic={'tunnel': {'replay': True}})),
          main.benign_window_duration({}), main.tunnel_windows_planned({}))
 _war_src = _war[_war.index("def run_wartime_phase("):]
-_order = (_war_src.index("run_single_window(BENIGN_WINDOW") < _war_src.index("run_single_window(REPLAY_WINDOW")
+_order = (_war_src.index("run_single_window(BENIGN_WINDOW") < _war_src.index('run_single_window(replay["name"]')
           < _war_src.index("if dnsexfil_enabled and dnsexfil_configs:\n        # Verify")
           < _war_src.index('run_single_window("wartime"'))
 _bd = FlagTunnel(); _bd.alarms = {'a.org', 'b.org'}
@@ -789,6 +789,37 @@ for _bad in ({'metrics': {'paxson': {'compressors': ['gzip']}}}, {'metrics': {'p
         main.config_paxson_compressors(_bad); _px_bad.append(False)
     except ValueError:
         _px_bad.append(True)
+# TR1: several tunnel pcaps, one window each; the single-pcap form still gives one 'tunnel_replay' window.
+def _replays(tunnel):
+    try:
+        return main.get_tunnel_replays({'traffic': {'tunnel': {'replay': True, **tunnel}}})
+    except ValueError as e:
+        return 'error'
+_r_multi = _replays({'pps': 50, 'expansion_factor': 2, 'pcaps': [
+    {'pcap': 'iodine-NULL.pcap', 'tunneling_domains': ['GGY666.tk']},
+    {'pcap': 'dnscat2.pcap', 'tunneling_domains': ['example.com'], 'name': 'dnscat2', 'pps': 100, 'expansion_factor': 1.6}]})
+_r_single = _replays({'pcap': 'iodine.pcap', 'tunneling_domains': ['example.com']})
+_r_errors = [_replays(t) for t in (
+    {'pcap': 'a.pcap', 'tunneling_domains': ['a.com'], 'pcaps': [{'pcap': 'b.pcap', 'tunneling_domains': ['b.com']}]},
+    {'pcaps': [{'pcap': 'a.pcap'}]},
+    {'pcaps': [{'pcap': 'a.pcap', 'tunneling_domains': ['x.a.com']}]},
+    {'pcaps': [{'pcap': 'a.pcap', 'tunneling_domains': ['a.com'], 'speed': 1}]},
+    {'pcaps': [{'pcap': 'a.pcap', 'tunneling_domains': ['a.com']}, {'pcap': 'a.pcap', 'tunneling_domains': ['b.com']}]},
+    {'pcaps': []})]
+_r_missing = [label for label, _ in main.missing_pcaps({'traffic': {'pcap_path': '/nonexistent', 'tunnel': {
+    'replay': True, 'pcaps': [{'pcap': 'a.pcap', 'tunneling_domains': ['a.com']},
+                              {'pcap': 'b.pcap', 'tunneling_domains': ['b.com']}]}}})]
+check("TR1 several tunnel pcaps, one window each",
+      [(r['name'], r['pcap'], r['tunneling_domains'], r['pps'], r['expansion_factor']) for r in _r_multi] == [
+          ('tunnel_replay_iodine-NULL', 'iodine-NULL.pcap', ['ggy666.tk'], 50, 2.0),
+          ('dnscat2', 'dnscat2.pcap', ['example.com'], 100, 1.6)]
+      and [r['name'] for r in _r_single] == ['tunnel_replay'] and _r_errors == ['error'] * 6
+      and _r_missing == ['tunnel (tunnel_replay_a)', 'tunnel (tunnel_replay_b)']
+      and main.get_tunnel_replays({'traffic': {'tunnel': {'pcaps': [{'pcap': 'a.pcap'}]}}}) == []
+      and 'detector.reset()' in _war_src[_war_src.index('for replay_idx, replay in enumerate(replays)'):
+                                        _war_src.index('run_single_window(replay["name"]')],
+      "multi=%s single=%s errors=%s missing=%s" % ([r['name'] for r in _r_multi], _r_single, _r_errors, _r_missing))
+
 # N1: malformed names are dropped and recorded per registered domain (also without an eTLD+1).
 ev.wartime_stop_event.clear()
 _dn = ev.run_wartime([Never()], gen([evt('ok.example.com'), evt('bad_x.example.com'), evt('bad_y.example.com'),

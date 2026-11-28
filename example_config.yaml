@@ -27,6 +27,14 @@ traffic:
     pcap: "tunneling.pcap"
     pps: 0
     tunneling_domains: ["tunnel.com"]   # replay only: the tunnel domains in the pcap (ground truth)
+    # Several pcaps, one window each (instead of pcap + tunneling_domains):
+    # pcaps:
+    #   - pcap: "iodine-NULL.pcap"
+    #     tunneling_domains: ["ggy666.tk"]
+    #   - pcap: "dnscat2.pcap"
+    #     tunneling_domains: ["example.com"]
+    #     name: "dnscat2"         # window name (default tunnel_replay_<file stem>)
+    #     pps: 100                # optional, default traffic.tunnel.pps
     tunnel_server_ip: 192.168.4.4   # must be in 192.168.0.0/16
     expansion_factor: 1.6      # tunnel replay window only
 

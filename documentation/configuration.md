@@ -50,12 +50,36 @@ Lines of allowlisted domains never reach a detector. Do not allowlist a tunnelin
 
 | Key | Type | Description | Default |
 | --- | --- | --- | --- |
-| `traffic.tunnel.replay` | bool | Replay `traffic.tunnel.pcap` in its own window, `tunnel_replay`, after the benign-only window and before the DNSExfiltrator configurations. Can be combined with DNSExfiltrator | `false` |
-| `traffic.tunnel.pcap` | string | File name of the tunnel pcap | — |
-| `traffic.tunnel.pps` | int | Replay rate in packets per second | original timing |
-| `traffic.tunnel.tunneling_domains` | list of strings | The tunnel domains contained in the replayed pcap: the ground truth of the tunnel replay window. Required with `replay`, ignored otherwise (a log line says so). Never used for the resolver configuration | `[]` |
+| `traffic.tunnel.replay` | bool | Replay the tunnel pcap(s), each in its own window, after the benign-only window and before the DNSExfiltrator configurations. Can be combined with DNSExfiltrator | `false` |
+| `traffic.tunnel.pcaps` | list | Several tunnel pcaps, one window each, in this order (see below). Use either this list or `pcap` with `tunneling_domains` | — |
+| `traffic.tunnel.pcap` | string | File name of a single tunnel pcap; its window is named `tunnel_replay` | — |
+| `traffic.tunnel.pps` | int | Replay rate in packets per second (default for every entry of `pcaps`) | original timing |
+| `traffic.tunnel.tunneling_domains` | list of strings | The tunnel domains contained in the single `pcap`: the ground truth of its window. Required with `replay` and `pcap`, ignored without `replay` (a log line says so). Never used for the resolver configuration | `[]` |
 | `traffic.tunnel.tunnel_server_ip` | IP | Address the simulated TLD forwards the routed domains to; must lie in `192.168.0.0/16` (`server-network`), and with DNSExfiltrator it must be `192.168.4.4`, the server container's address (checked at setup) | `192.168.4.4` |
-| `traffic.tunnel.expansion_factor` | number | Ratio of encoded query characters to payload bytes of the replayed tunnel, used to estimate its net volume (tunnel replay window only) | `1` |
+| `traffic.tunnel.expansion_factor` | number | Ratio of encoded query characters to payload bytes of the replayed tunnel, used to estimate its net volume (tunnel replay windows only; default for every entry of `pcaps`) | `1` |
+
+Entries of `traffic.tunnel.pcaps`:
+
+| Key | Type | Description | Default |
+| --- | --- | --- | --- |
+| `pcap` | string | File name of the tunnel pcap in `traffic.pcap_path` | required |
+| `tunneling_domains` | list of strings | The tunnel domains in this pcap: the ground truth of its window | required |
+| `name` | string | Name of the window and its results file; must be unique and must not be `benign_only`, `wartime` or a DNSExfiltrator configuration name | `tunnel_replay_<file name without extension>` |
+| `pps` | int | Replay rate of this pcap | `traffic.tunnel.pps` |
+| `expansion_factor` | number | Expansion factor of this tunnel | `traffic.tunnel.expansion_factor` |
+
+```yaml
+traffic:
+  tunnel:
+    replay: true
+    pcaps:
+      - pcap: "iodine-NULL.pcap"          # window tunnel_replay_iodine-NULL
+        tunneling_domains: ["ggy666.tk"]
+      - pcap: "dnscat2.pcap"
+        tunneling_domains: ["example.com"]
+        name: "dnscat2"
+        pps: 100
+```
 
 Each tunneling domain must be a registered domain (eTLD+1 per the ICANN section of the Public Suffix List; private suffixes such as `duckdns.org` do not count), e.g. `example.co.uk`, not `tunnel.example.co.uk`.
 
@@ -108,7 +132,7 @@ The configurations run in the order baseline, sweeps, profiles; the dashboard gr
 The run aborts before any container starts when
 
 - a renamed key is set: `timing.duration` (use `timing.wartime_duration`), `detector.names` (use `detectors.active`),
-- `traffic.tunnel.replay` is set without `traffic.tunnel.tunneling_domains`, or a tunneling domain is not a registered domain,
+- `traffic.tunnel.replay` is set without `traffic.tunnel.tunneling_domains` (single `pcap`) or an entry of `traffic.tunnel.pcaps` lacks `pcap` or `tunneling_domains`, both forms are used at once, an entry has an unknown key, two replays get the same window name, or a tunneling domain is not a registered domain,
 - a DNSExfiltrator configuration has no domains or a domain that is not a registered domain,
 - a DNSExfiltrator block uses an unknown parameter, a sweep an unknown `parameter`, or a `domain_count` outside 1 to the size of its domain list,
 - a sweep has a key other than `name`, `parameter`, `values` and `domains`, or no non-empty `values` list,
