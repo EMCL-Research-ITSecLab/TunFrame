@@ -14,13 +14,14 @@ const METRICS = [
   {key: "precision", label: "Precision", max: 1, fmt: v => v.toFixed(3), cell: v => v.toFixed(2)},
   {key: "recall", label: "Recall", max: 1, fmt: v => v.toFixed(3), cell: v => v.toFixed(2)},
   {key: "fpr", label: "FPR", lower: true, fmt: v => v.toPrecision(3), cell: v => v ? v.toPrecision(2) : "0"},
+  {key: "net_up_bytes", label: "Net leak", lower: true, fmt: TF.fmtBytes, cell: TF.fmtBytes, axis: TF.fmtBytes},
+  {key: "paxson_up_bytes", label: "Paxson leak", lower: true, fmt: TF.fmtBytes, cell: TF.fmtBytes, axis: TF.fmtBytes},
+  {key: "traffic_volume_up_bytes", label: "Leak up", lower: true, fmt: TF.fmtBytes, cell: TF.fmtBytes, axis: TF.fmtBytes},
+  {key: "runtime", label: "Runtime", lower: true, fmt: v => `${v.toFixed(1)} s`, cell: v => `${v.toFixed(1)}s`},
+  // Leaked shares: secondary to the absolute volumes above, kept at the end.
   {key: "ulv_percent", label: "ULV %", max: 100, lower: true, fmt: pct, cell: v => `${v.toFixed(0)}%`, axis: pct0},
   {key: "dlv_percent", label: "DLV %", max: 100, lower: true, fmt: pct, cell: v => `${v.toFixed(0)}%`, axis: pct0},
-  {key: "net_up_bytes", label: "Net leak", lower: true, fmt: TF.fmtBytes, cell: TF.fmtBytes, axis: TF.fmtBytes},
-  {key: "traffic_volume_up_bytes", label: "Leak up", lower: true, fmt: TF.fmtBytes, cell: TF.fmtBytes, axis: TF.fmtBytes},
-  {key: "paxson_up_bytes", label: "Paxson leak", lower: true, fmt: TF.fmtBytes, cell: TF.fmtBytes, axis: TF.fmtBytes},
   {key: "paxson_ulv_percent", label: "Paxson ULV %", max: 100, lower: true, fmt: pct, cell: v => `${v.toFixed(0)}%`, axis: pct0},
-  {key: "runtime", label: "Runtime", lower: true, fmt: v => `${v.toFixed(1)} s`, cell: v => `${v.toFixed(1)}s`},
 ];
 // Benign-only ranking columns (benign-only window: every alarm is a false positive). "tunnel":
 // needs finished tunnel configurations. tunnel_fpr: mean FPR over them; change: tunnel minus benign.
@@ -37,23 +38,26 @@ const BENIGN_COLUMNS = [
 ];
 // Configuration ranking columns: each finished tunnel configuration over all detectors.
 // evasive: the sort direction that puts the most evasive configuration first (first click).
+// Absolute volumes and F1 first; the leaked shares (%) come last. meter: true scales to the column maximum.
 const CONFIG_COLUMNS = [
-  {key: "mean_ulv", label: "Mean ULV %", fmt: pct, evasive: "desc", meter: 100,
-   title: "share of the file that left before the alarm, mean over the detectors"},
-  {key: "min_ulv", label: "Min ULV %", fmt: pct, evasive: "desc", title: "share that left even before the best detector's alarm"},
+  {key: "mean_paxson_leak", label: "Mean Paxson leak", fmt: v => TF.fmtBytes(v), evasive: "desc", meter: true,
+   title: "upper bound on the bytes that left before the alarm (Paxson et al. 2013), mean over the detectors"},
   {key: "mean_net", label: "Mean net leak", fmt: v => TF.fmtBytes(v), evasive: "desc",
    title: "file bytes before the alarm, mean over the detectors (DNSExfiltrator mode)"},
-  {key: "mean_paxson_ulv", label: "Mean Paxson ULV %", fmt: pct, evasive: "desc",
-   title: "Paxson bound of the queries before the alarm over that of all tunnel queries, mean over the detectors"},
+  {key: "mean_f1", label: "Mean F1", fmt: v => v.toFixed(3), evasive: "asc"},
+  {key: "detected", label: "Detected by", evasive: "asc", title: "detectors that flagged a tunneling domain"},
   {key: "paxson", label: "Paxson bound", fmt: v => TF.fmtBytes(v), evasive: "desc",
    title: "upper bound on the bytes all tunnel queries of the window can carry"},
   {key: "rate", label: "Exfil rate", fmt: v => `${TF.fmtBytes(v)}/s`, evasive: "desc",
    title: "Paxson bound over the time from the first to the last tunnel query"},
   {key: "file", label: "File", fmt: v => TF.fmtBytes(v), evasive: "desc", title: "file size the tool announced"},
-  {key: "detected", label: "Detected by", evasive: "asc", title: "detectors that flagged a tunneling domain"},
-  {key: "mean_f1", label: "Mean F1", fmt: v => v.toFixed(3), evasive: "asc"},
   {key: "tunnel_queries", label: "Tunnel q.", fmt: v => TF.fmtCompact(v), evasive: "desc"},
   {key: "duration", label: "Window", fmt: v => TF.fmtDuration(v), evasive: "desc", title: "length of the configuration's window"},
+  {key: "mean_ulv", label: "Mean ULV %", fmt: pct, evasive: "desc",
+   title: "share of the file that left before the alarm, mean over the detectors"},
+  {key: "min_ulv", label: "Min ULV %", fmt: pct, evasive: "desc", title: "share that left even before the best detector's alarm"},
+  {key: "mean_paxson_ulv", label: "Mean Paxson ULV %", fmt: pct, evasive: "desc",
+   title: "Paxson bound of the queries before the alarm over that of all tunnel queries, mean over the detectors"},
 ];
 // Paxson ranking columns: one row per tunnel domain and window (dataset_statistics.paxson_by_domain).
 const PAXSON_COLUMNS = [
@@ -71,21 +75,23 @@ const PAXSON_COLUMNS = [
    title: "DNSExfiltrator windows: Paxson bound of the window over the file bytes that crossed the tunnel (≥ 1 if the bound is correct)"},
 ];
 
-// Detector ranking columns: exfiltration volume first, then detection quality.
+// Detector ranking columns: F1 and the absolute leaked volumes first; the leaked shares (%) last.
 const RANK_COLUMNS = [
-  {key: "ulv_percent", label: "ULV %", fmt: pct, lower: true, meter: 100},
-  {key: "net_up_bytes", label: "Net leak", fmt: TF.fmtBytes, lower: true},
-  {key: "paxson_ulv_percent", label: "Paxson ULV %", fmt: pct, lower: true,
-   title: "Paxson bound of the queries before the alarm over that of all tunnel queries"},
+  {key: "f1", label: "Mean F1", fmt: v => v.toFixed(3), meter: 1},
   {key: "paxson_up_bytes", label: "Paxson leak", fmt: TF.fmtBytes, lower: true,
    title: "upper bound on the bytes the tunnel queries before the alarm can carry (Paxson et al. 2013)"},
-  {key: "f1", label: "Mean F1", fmt: v => v.toFixed(3), meter: 1},
+  {key: "net_up_bytes", label: "Net leak", fmt: TF.fmtBytes, lower: true, title: "file bytes before the alarm (DNSExfiltrator mode)"},
+  {key: "traffic_volume_up_bytes", label: "Leak up (raw)", fmt: TF.fmtBytes, lower: true,
+   title: "query name bytes of the tunnel queries before the alarm"},
   {key: "precision", label: "Precision", fmt: v => v.toFixed(3)},
   {key: "recall", label: "Recall", fmt: v => v.toFixed(3)},
   {key: "fpr", label: "FPR", fmt: v => v.toPrecision(3), lower: true},
-  {key: "dlv_percent", label: "DLV %", fmt: pct, lower: true},
   {key: "detected", label: "Detected"},
   {key: "runtime", label: "Runtime", fmt: v => `${v.toFixed(1)} s`, lower: true},
+  {key: "ulv_percent", label: "ULV %", fmt: pct, lower: true},
+  {key: "paxson_ulv_percent", label: "Paxson ULV %", fmt: pct, lower: true,
+   title: "Paxson bound of the queries before the alarm over that of all tunnel queries"},
+  {key: "dlv_percent", label: "DLV %", fmt: pct, lower: true},
 ];
 const axisFmt = m => m.axis || (m.max === 1 ? (v => v.toFixed(1)) : TF.fmtCompact);
 // Resource series keep their color across runs: color follows the entity.
@@ -102,12 +108,12 @@ const state = {
   metrics: {runId: null, offset: -1, samples: []},
   log: {tab: "run", runId: null, configKey: null, offsets: {run: -1, server: -1, client: -1}, text: {run: "", server: "", client: ""}},
   metric: METRICS[0], heatMetric: METRICS[0], sweepMetric: METRICS[0], detector: null, sweep: null,
-  rankSort: {key: "ulv_percent", dir: "asc"},
+  rankSort: {key: "f1", dir: "desc"},
   // Detectors card: "wartime" / "benign" ranking; null = automatic (benign until a tunnel configuration finished)
   detMode: null, benignSort: {key: "fpr", dir: "asc"},
-  configSort: {key: "mean_ulv", dir: "desc"},   // configuration ranking: most exfiltrated first
+  configSort: {key: "mean_paxson_leak", dir: "desc"},   // configuration ranking: most exfiltrated bytes first
   paxsonSort: {key: "I", dir: "desc"},           // Paxson ranking: largest bound first
-  tradeoff: {y: "ulv_percent", mode: "means"},  // leakage over false alarms
+  tradeoff: {y: "paxson_up_bytes", mode: "means"},  // leakage over false alarms
   showTable: false, lastControlId: null, timer: null,
   followLatest: true,   // switch to a newly started run unless an older run was picked
 };
@@ -522,8 +528,8 @@ function renderWartimeRanking() {
     return direction === "asc" ? va - vb : vb - va;
   };
   const byKey = k => RANK_COLUMNS.find(c => c.key === k);
-  const ranked = [...dets].sort((a, b) => cmp(a, b, sortCol, dir) || cmp(a, b, byKey("ulv_percent"), "asc")
-    || cmp(a, b, byKey("f1"), "desc") || a.localeCompare(b));
+  const ranked = [...dets].sort((a, b) => cmp(a, b, sortCol, dir) || cmp(a, b, byKey("f1"), "desc")
+    || cmp(a, b, byKey("paxson_up_bytes"), "asc") || cmp(a, b, byKey("net_up_bytes"), "asc") || a.localeCompare(b));
   if (!dets.includes(state.detector)) state.detector = ranked[0];
   const det = state.detector, sw = d => `<span class="swatch" style="background:${detectorColor(d)}"></span>`;
   const head = RANK_COLUMNS.map(c => {
@@ -544,28 +550,31 @@ function renderWartimeRanking() {
   $("det-kpis").innerHTML = kpi("Mean F1", show(mean(det, "f1"), v => v.toFixed(3)))
     + kpi("Mean recall", show(mean(det, "recall"), v => v.toFixed(3)))
     + kpi("Mean FPR", show(mean(det, "fpr"), v => v.toPrecision(3)))
-    + kpi("Mean ULV %", show(mean(det, "ulv_percent"), pct))
+    + kpi("Mean Paxson leak", show(mean(det, "paxson_up_bytes"), TF.fmtBytes))
+    + kpi("Mean net leak", show(mean(det, "net_up_bytes"), TF.fmtBytes))
     + kpi("Detected", `${detected(det)} / ${configs.length}`)
     + kpi("Time per line", show(mean(det, "avg_process_time_ms"), v => `${v.toPrecision(2)} ms`));
-  const PRF = ["Precision", "Recall", "F1"], LEAK = ["ULV %", "DLV %"];
+  const PRF = ["Precision", "Recall", "F1"], LEAK = ["Paxson leak", "Net leak", "Leak up (raw)"];
   TF.bars($("chart-det-prf"), {
     label: `Precision, recall and F1 of ${det}`, yMax: 1, yFmt: v => v.toFixed(1), seriesNames: PRF, sections,
     colorOf: n => TF.series(PRF.indexOf(n)),
     groups: configs.map(c => ({name: c.name, values: {Precision: valueOf(c, det, "precision"), Recall: valueOf(c, det, "recall"), F1: valueOf(c, det, "f1")}})),
   });
   TF.bars($("chart-det-leak"), {
-    label: `Leaked share of ${det}`, yMax: 100, yFmt: pct0, seriesNames: LEAK, sections,
+    label: `Bytes leaked before the alarm of ${det}`, yFmt: TF.fmtBytes, seriesNames: LEAK, sections,
     colorOf: n => TF.series(LEAK.indexOf(n)),
-    groups: configs.map(c => ({name: c.name, values: {"ULV %": valueOf(c, det, "ulv_percent"), "DLV %": valueOf(c, det, "dlv_percent")}})),
+    groups: configs.map(c => ({name: c.name, values: {"Paxson leak": valueOf(c, det, "paxson_up_bytes"),
+      "Net leak": valueOf(c, det, "net_up_bytes"), "Leak up (raw)": valueOf(c, det, "traffic_volume_up_bytes")}})),
   });
-  const cols = ["precision", "recall", "f1", "fpr", "ulv_percent", "dlv_percent", "tp", "fp", "fn", "tn", "net_up_bytes", "traffic_volume_up_bytes", "paxson_ulv_percent", "paxson_up_bytes", "runtime"];
+  const cols = ["f1", "precision", "recall", "fpr", "tp", "fp", "fn", "tn", "paxson_up_bytes", "net_up_bytes", "traffic_volume_up_bytes", "runtime", "ulv_percent", "paxson_ulv_percent", "dlv_percent"];
   const fmts = {precision: v => v.toFixed(3), recall: v => v.toFixed(3), f1: v => v.toFixed(3), fpr: v => v.toPrecision(3),
                 ulv_percent: pct, dlv_percent: pct, net_up_bytes: TF.fmtBytes, traffic_volume_up_bytes: TF.fmtBytes, paxson_ulv_percent: pct, paxson_up_bytes: TF.fmtBytes,
                 runtime: v => `${v.toFixed(1)} s`};
   const groupOf = new Map((run.config_groups || []).map(g => [g.name, g.group]));
   let last = null;
-  $("det-table").innerHTML = `<tr><th>Configuration</th><th>Precision</th><th>Recall</th><th>F1</th><th>FPR</th><th>ULV %</th><th>DLV %</th>
-      <th>TP</th><th>FP</th><th>FN</th><th>TN</th><th>Net leak</th><th>Leak up (raw)</th><th>Paxson ULV %</th><th>Paxson leak</th><th>Runtime</th></tr>`
+  $("det-table").innerHTML = `<tr><th>Configuration</th><th>F1</th><th>Precision</th><th>Recall</th><th>FPR</th>
+      <th>TP</th><th>FP</th><th>FN</th><th>TN</th><th>Paxson leak</th><th>Net leak</th><th>Leak up (raw)</th><th>Runtime</th>
+      <th>ULV %</th><th>Paxson ULV %</th><th>DLV %</th></tr>`
     + configs.map(c => {
       const g = groupOf.get(c.name), head = sections && g !== last ? `<tr class="group-row"><td class="l" colspan="16">${TF.esc(g || "")}</td></tr>` : "";
       last = g;
@@ -579,7 +588,8 @@ function renderWartimeRanking() {
 // The x axis fits the data instead of [0, 1].
 function renderTradeoff() {
   const run = state.run, {configs} = finishedConfigs(run), {y, mode} = state.tradeoff;
-  const yName = y === "paxson_ulv_percent" ? "Paxson ULV %" : "ULV %";
+  const yName = {paxson_up_bytes: "Paxson leak", net_up_bytes: "Net leak", ulv_percent: "ULV %"}[y] || y;
+  const share = y.endsWith("_percent");
   const fmtX = v => v === 0 ? "0" : v.toPrecision(2);
   const points = d => mode === "means"
     ? [{x: meanOf(configs, d, "fpr"), y: meanOf(configs, d, y), label: `${d} · mean over ${configs.length} configurations`}]
@@ -587,9 +597,9 @@ function renderTradeoff() {
   $("tradeoff-sub").textContent = mode === "means" ? "one point per detector · lower left is better"
                                                    : "one point per detector and configuration · lower left is better";
   TF.scatter($("chart-tradeoff"), {
-    label: `${yName} over false positive rate`, yMax: 100, height: 260, xName: "FPR", yName, inset: 10,
-    xFmt: fmtX, yFmt: v => `${v.toFixed(0)} %`,
-    xLabel: "False positive rate (lower is better)", yLabel: `${yName} leaked before the alarm`,
+    label: `${yName} over false positive rate`, yMax: share ? 100 : null, height: 260, xName: "FPR", yName, inset: 10,
+    xFmt: fmtX, yFmt: share ? (v => `${v.toFixed(0)} %`) : TF.fmtBytes,
+    xLabel: "False positive rate (lower is better)", yLabel: share ? `${yName} leaked before the alarm` : `${yName} before the alarm`,
     series: detectors(run).map(d => ({name: d, color: detectorColor(d),
       points: points(d).filter(p => p.x != null && p.y != null)})),
   });
@@ -787,7 +797,8 @@ function renderConfigRanking() {
     const ran = c.detectors.length;
     return {name: c.name, entry: c, group: groupOf.get(c.name),
             mean_ulv: mean(ulv), min_ulv: ulv.length ? Math.min(...ulv) : null, mean_net: mean(vals("net_up_bytes")),
-            mean_paxson_ulv: mean(vals("paxson_ulv_percent")), paxson: stats.paxson_bound_bytes ?? null,
+            mean_paxson_ulv: mean(vals("paxson_ulv_percent")), mean_paxson_leak: mean(vals("paxson_up_bytes")),
+            paxson: stats.paxson_bound_bytes ?? null,
             rate: stats.exfil_rate_bytes_per_s ?? null,
             file: stats.exfil_file_bytes ?? stats.exfil_file_bytes_server ?? null,
             detected: c.detectors.filter(d => (d.tp ?? 0) > 0).length, ran, mean_f1: mean(vals("f1")),
@@ -800,7 +811,7 @@ function renderConfigRanking() {
     if (va == null || vb == null) return (va == null) - (vb == null);   // missing values last
     return direction === "asc" ? va - vb : vb - va;
   };
-  rows.sort((a, b) => cmp(a, b, sortCol.key, dir) || cmp(a, b, "mean_ulv", "desc") || cmp(a, b, "mean_net", "desc")
+  rows.sort((a, b) => cmp(a, b, sortCol.key, dir) || cmp(a, b, "mean_paxson_leak", "desc") || cmp(a, b, "mean_net", "desc")
     || a.name.localeCompare(b.name));
   const head = CONFIG_COLUMNS.map(c => {
     const active = c.key === sortCol.key, arrow = active ? (dir === "asc" ? " ▲" : " ▼") : "";
@@ -812,7 +823,8 @@ function renderConfigRanking() {
       const cells = CONFIG_COLUMNS.map(c => {
         const v = r[c.key];
         const text = c.key === "detected" ? `${v} / ${r.ran}` : show(v, c.fmt);
-        const meter = c.meter ? `<span class="mini-meter" aria-hidden="true"><i style="width:${Math.min(100, Math.max(0, 100 * (v || 0) / c.meter))}%"></i></span>` : "";
+        const scale = c.meter === true ? Math.max(0, ...rows.map(x => x[c.key] || 0)) || 1 : c.meter;
+        const meter = c.meter ? `<span class="mini-meter" aria-hidden="true"><i style="width:${Math.min(100, Math.max(0, 100 * (v || 0) / scale))}%"></i></span>` : "";
         return `<td class="mono">${text}${meter}</td>`;
       }).join("");
       const group = r.group && r.group.group !== r.name ? ` <span class="muted small">${TF.esc(r.group.group)}</span>` : "";
