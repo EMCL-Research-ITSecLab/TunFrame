@@ -408,6 +408,15 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
             active = counts["tunnel_active_seconds"]
             counts["net_rate_bytes_per_s"] = net / active if active > 0 else None
             counts["paxson_net_ratio"] = counts["paxson_bound_bytes"] / net
+    # Net leak: one variable for every tunnel window. DNSExfiltrator windows decode the file bytes
+    # exactly; windows without a decoder (tunnel replays) use the Paxson bound.
+    paxson_net = payload is None and paxson_per_detector is not None and counts.get("tunnel_queries", 0) > 0
+    if payload is not None:
+        counts["tunnel_net_method"] = "decoded"
+    elif paxson_net:
+        counts["tunnel_net_up_bytes"] = counts["paxson_bound_bytes"]
+        counts["net_rate_bytes_per_s"] = counts.get("exfil_rate_bytes_per_s")
+        counts["tunnel_net_method"] = "paxson_bound"
 
     results = []
     for i, detector in enumerate(detectors):
@@ -421,6 +430,9 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
             result["net_up_bytes"] = detector_net[i]
             result["estimated_real_traffic_up_bytes"] = detector_net[i]
             result["net_volume_method"] = "decoded"
+        elif paxson_net:
+            result["net_up_bytes"] = paxson_per_detector[i]["paxson_up_bytes"]
+            result["net_volume_method"] = "paxson_bound"
         else:
             result["net_volume_method"] = "expansion_factor"
         if paxson_per_detector is not None:

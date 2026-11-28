@@ -780,6 +780,14 @@ check("P1 Paxson bound per window and detector",
           _pc.get('paxson_tunnel_queries'), _px_drop, _pc.get('paxson_bound_bytes'),
           _pn.get('paxson_up_bytes'), _pf.get('paxson_up_bytes'), _pc.get('exfil_rate_bytes_per_s'),
           _pn.get('paxson_ulv_percent'), _pf.get('paxson_ulv_percent')))
+# NL1: in a window without decoder (tunnel replay) the net leak IS the Paxson bound, and ULV % uses it.
+check("NL1 replay net leak is the Paxson bound",
+      (_pn['net_up_bytes'], _pf['net_up_bytes']) == (_pn['paxson_up_bytes'], _pf['paxson_up_bytes'])
+      and _pn['net_volume_method'] == 'paxson_bound' and _pn['ulv_basis'] == 'paxson_bound'
+      and _pc['tunnel_net_method'] == 'paxson_bound' and _pc['tunnel_net_up_bytes'] == _pc['paxson_bound_bytes'],
+      "net=%s/%s paxson=%s/%s method=%s basis=%s window=%s" % (_pn.get('net_up_bytes'), _pf.get('net_up_bytes'),
+          _pn.get('paxson_up_bytes'), _pf.get('paxson_up_bytes'), _pn.get('net_volume_method'), _pn.get('ulv_basis'),
+          _pc.get('tunnel_net_method')))
 _px_bad = []
 for _bad in ({'metrics': {'paxson': {'compressors': ['gzip']}}}, {'metrics': {'paxson': {'compressors': []}}}):
     try:

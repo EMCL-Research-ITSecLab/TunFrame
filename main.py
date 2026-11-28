@@ -936,9 +936,12 @@ def add_leak_shares(results: list, counts: dict) -> None:
     ``ulv_percent`` is how much of the exfiltrated file left before the
     detector's alarm. In DNSExfiltrator mode it is exact: ``net_up_bytes`` (file
     bytes of the data chunks before the alarm) over the file size the tool
-    announced (``ulv_basis: "file"``). Otherwise, or if the size is unknown, it
-    is the share of the window's raw tunnel uplink payload (query names) that
-    passed before the alarm (``ulv_basis: "tunnel_payload"``). ``dlv_percent``
+    announced (``ulv_basis: "file"``). Where the net leak is the Paxson bound
+    (tunnel replays, ``net_volume_method: "paxson_bound"``) it is that bound
+    over the bound of all tunnel queries of the window (``ulv_basis:
+    "paxson_bound"``), so ULV % always relates the net leak to the whole.
+    Otherwise it is the share of the window's raw tunnel uplink payload (query
+    names) that passed before the alarm (``ulv_basis: "tunnel_payload"``). ``dlv_percent``
     is the raw share for the downlink (answer records). ``paxson_ulv_percent``
     is the detector's Paxson bound over the window's (``paxson_bound_bytes``).
     Allowlisted tunnel traffic never raises an alarm, so it counts as leaked.
@@ -946,17 +949,20 @@ def add_leak_shares(results: list, counts: dict) -> None:
     """
     up, down = counts.get("tunnel_up_bytes", 0), counts.get("tunnel_down_bytes", 0)
     file_bytes = counts.get("exfil_file_bytes") or counts.get("exfil_file_bytes_server")
+    paxson_total = counts.get("paxson_bound_bytes")
     for result in results or []:
         lv_up = (result.get("traffic_volume_up_bytes") or 0) + (result.get("allowlisted_tunnel_up_bytes") or 0)
         lv_down = (result.get("traffic_volume_down_bytes") or 0) + (result.get("allowlisted_tunnel_down_bytes") or 0)
         if result.get("net_up_bytes") is not None and file_bytes:
             result["ulv_percent"] = min(100.0, 100.0 * result["net_up_bytes"] / file_bytes)
             result["ulv_basis"] = "file"
+        elif result.get("net_volume_method") == "paxson_bound" and paxson_total:
+            result["ulv_percent"] = min(100.0, 100.0 * result["net_up_bytes"] / paxson_total)
+            result["ulv_basis"] = "paxson_bound"
         else:
             result["ulv_percent"] = min(100.0, 100.0 * lv_up / up) if up else None
             result["ulv_basis"] = "tunnel_payload"
         result["dlv_percent"] = min(100.0, 100.0 * lv_down / down) if down else None
-        paxson_total = counts.get("paxson_bound_bytes")
         if result.get("paxson_up_bytes") is not None:
             result["paxson_ulv_percent"] = (min(100.0, 100.0 * result["paxson_up_bytes"] / paxson_total)
                                             if paxson_total else None)
@@ -1081,7 +1087,7 @@ def build_and_save_metadata(
             **{key: counts[key] for key in (
                 "tunnel_net_up_bytes", "tunnel_data_queries", "tunnel_init_queries", "tunnel_dilution_queries",
                 "tunnel_retried_queries", "exfil_file_bytes", "exfil_file_bytes_server", "init_encoding",
-                "source_file_bytes", "net_volume_check", "window_seconds",
+                "source_file_bytes", "net_volume_check", "window_seconds", "tunnel_net_method",
                 "paxson_bound_bytes", "paxson_tunnel_queries", "paxson_one_transfer",
                 "tunnel_active_seconds", "exfil_rate_bytes_per_s", "net_rate_bytes_per_s", "paxson_net_ratio",
                 "paxson_by_domain", "paxson_groups", "dropped_lines", "dropped_queries", "dropped_tunnel_lines",

@@ -215,7 +215,7 @@ def _heatmap(plt, t, configs, detectors, key, path) -> None:
     plt.close(fig)
 
 
-def _tradeoff(plt, t, configs, detectors, path, y_key="paxson_up_bytes", y_label="Paxson leak") -> bool:
+def _tradeoff(plt, t, configs, detectors, path, y_key="net_up_bytes", y_label="Net leak") -> bool:
     """Leakage over false alarms: one point per detector, means over the configurations.
 
     Per configuration, recall is almost always 0 or 1 and the FPR almost 0, so
@@ -274,9 +274,9 @@ def _sweep_chart(plt, t, sweep, configs_by_name, detectors, path) -> bool:
     numeric = all(isinstance(v, (int, float)) and not isinstance(v, bool) for v, _ in points)
     xs = [v for v, _ in points] if numeric else list(range(len(points)))
     fig, axes = _figure(plt, t, 8.5, 3.4, ncols=2)
-    # Right panel: the absolute leak (Paxson bound before the alarm); ULV % for runs without it.
-    leak = "paxson_up_bytes" if any(_value(c, d, "paxson_up_bytes") is not None
-                                    for _, c in points for d in detectors) else "ulv_percent"
+    # Right panel: the net leak before the alarm; ULV % for runs without it.
+    leak = "net_up_bytes" if any(_value(c, d, "net_up_bytes") is not None
+                                 for _, c in points for d in detectors) else "ulv_percent"
     for ax, key, ylim in ((axes[0], "f1", (0, 1.05)), (axes[1], leak, (0, 105) if leak == "ulv_percent" else None)):
         for i, det in enumerate(detectors):
             ys = [_value(c, det, key) for _, c in points]
@@ -364,7 +364,7 @@ def render_charts(run_dir: Path, state: dict) -> list:
         if any(_value(c, d, key) is not None for c in configs for d in detectors):
             chart("heatmaps", f"{label}{' (lower is better)' if lower else ''}", f"heatmap_{key}",
                   lambda t, path, key=key: _heatmap(plt, t, configs, detectors, key, path))
-    for key, label, name in (("paxson_up_bytes", "Paxson leak", "tradeoff"), ("net_up_bytes", "Net leak", "tradeoff_net")):
+    for key, label, name in (("net_up_bytes", "Net leak", "tradeoff"),):
         if any(_value(c, d, key) is not None for c in configs for d in detectors):
             chart("tradeoff", f"Leakage over false alarms: {label} over FPR (detector means, lower left is better)", name,
                   lambda t, path, key=key, label=label: _tradeoff(plt, t, configs, detectors, path, key, label))
@@ -462,9 +462,11 @@ NET_CHECK = {"match": "✓", "incomplete": "transfer incomplete", "mismatch": "�
 
 
 def _net_volume(stats: dict) -> str:
-    """Decoded tunnel data of a window next to the file size the tools reported."""
+    """Net tunnel data of a window: decoded bytes next to the file size, or the Paxson bound (replays)."""
     if stats.get("tunnel_net_up_bytes") is None:
         return ""
+    if stats.get("tunnel_net_method") == "paxson_bound":
+        return f"{fmt_bytes(stats['tunnel_net_up_bytes'])} (Paxson bound)"
     size = stats.get("exfil_file_bytes") or stats.get("exfil_file_bytes_server")
     note = NET_CHECK.get(stats.get("net_volume_check"), "")
     return f"{fmt_bytes(stats['tunnel_net_up_bytes'])} / {fmt_bytes(size) if size else '?'}" + (f" {note}" if note else "")
@@ -555,31 +557,31 @@ def _config_ranking(completed: list, detectors: list, groups: dict) -> str:
             "detected": sum(1 for row in c.get("detectors", []) if (row.get("tp") or 0) > 0),
             "ran": len(c.get("detectors", [])), "mean_f1": _mean(vals("f1")),
             "tunnel_queries": stats.get("tunnel_queries"),
-            "mean_paxson_ulv": _mean(vals("paxson_ulv_percent")), "paxson": stats.get("paxson_bound_bytes"),
-            "mean_paxson_leak": _mean(vals("paxson_up_bytes")),
+            "paxson": stats.get("paxson_bound_bytes"),
+
             "rate": stats.get("exfil_rate_bytes_per_s"),
         })
-    # Most exfiltrated bytes first; configurations without a Paxson value last.
-    rows.sort(key=lambda r: (r["mean_paxson_leak"] is None, -(r["mean_paxson_leak"] or 0), -(r["mean_net"] or 0), r["name"]))
-    top = max((r["mean_paxson_leak"] or 0 for r in rows), default=0) or 1
+    # Most exfiltrated bytes first; configurations without a net leak last.
+    rows.sort(key=lambda r: (r["mean_net"] is None, -(r["mean_net"] or 0), r["name"]))
+    top = max((r["mean_net"] or 0 for r in rows), default=0) or 1
     parts = ["<h2>Configuration ranking</h2><div class='card'><table><tr><th>#</th><th class='l'>Configuration</th>"
-             "<th class='l'>Group</th><th>Mean Paxson leak</th><th>Mean net leak</th><th>Mean F1</th><th>Detected by</th>"
+             "<th class='l'>Group</th><th>Mean net leak</th><th>Mean F1</th><th>Detected by</th>"
              "<th>Paxson bound</th><th>Exfil rate</th><th>File</th><th>Tunnel queries</th><th class='l'>Ended by</th>"
-             "<th>Mean ULV %</th><th>Min ULV %</th><th>Mean Paxson ULV %</th></tr>"]
+             "<th>Mean ULV %</th><th>Min ULV %</th></tr>"]
     for rank, r in enumerate(rows, 1):
-        meter = f"<span class='meter'><i style='width:{100 * (r['mean_paxson_leak'] or 0) / top:.0f}%'></i></span>"
+        meter = f"<span class='meter'><i style='width:{100 * (r['mean_net'] or 0) / top:.0f}%'></i></span>"
         parts.append(f"<tr><td>{rank}</td><td class='l'>{e(r['name'])}</td><td class='l'>{e(r['group'] if r['group'] != r['name'] else '')}</td>"
-                     f"<td>{_bytes(r['mean_paxson_leak'])}{meter}</td><td>{_bytes(r['mean_net'])}</td>"
+                     f"<td>{_bytes(r['mean_net'])}{meter}</td>"
                      f"<td>{_fmt(r['mean_f1'])}</td><td>{r['detected']} / {r['ran']}</td>"
                      f"<td>{_bytes(r['paxson'])}</td>"
                      f"<td>{_bytes(r['rate']) + '/s' if r['rate'] is not None else '–'}</td>"
                      f"<td>{fmt_bytes(r['file']) if r['file'] else '–'}</td>"
                      f"<td>{r['tunnel_queries'] if r['tunnel_queries'] is not None else '–'}</td>"
                      f"<td class='l'>{e(_ended_by(r['config']))}</td>"
-                     f"<td>{_pct(r['mean_ulv'])}</td><td>{_pct(r['min_ulv'])}</td><td>{_pct(r['mean_paxson_ulv'])}</td></tr>")
+                     f"<td>{_pct(r['mean_ulv'])}</td><td>{_pct(r['min_ulv'])}</td></tr>")
     parts.append("</table><p class='sub'>Which configuration exfiltrated the most data across all detectors, most "
-                 "first: mean Paxson leak over the detectors (upper bound on the bytes that left before the alarm), "
-                 "then mean net leak. Detected by: detectors that flagged a tunneling domain. The shares at the end "
+                 "first: mean net leak over the detectors (bytes that left before the alarm: decoded in DNSExfiltrator "
+                 "windows, the Paxson bound in tunnel replays). Detected by: detectors that flagged a tunneling domain. The shares at the end "
                  "relate the leak to the whole window.</p></div>")
     return "".join(parts)
 
@@ -617,13 +619,12 @@ def render_html(run_dir: Path, state: dict, charts: list) -> Path:
     # best F1 first, then the smallest leaked volume (as the dashboard ranking).
     if completed and detectors:
         parts.append("<h2>Detector comparison</h2><div class='card'><table><tr><th>#</th><th class='l'>Detector</th>"
-                     "<th>Mean F1</th><th>Paxson leak</th><th>Net leak</th><th>Leak up (raw)</th>"
+                     "<th>Mean F1</th><th>Net leak</th><th>Leak up (raw)</th>"
                      "<th>Precision</th><th>Recall</th><th>FPR</th><th>Detected</th><th>Runtime</th>"
-                     "<th>ULV %</th><th>Paxson ULV %</th><th>DLV %</th></tr>")
+                     "<th>ULV %</th><th>DLV %</th></tr>")
         mean_of = lambda d, key: _mean([_value(c, d, key) for c in completed])
         last = float("inf")
         ranked = sorted(detectors, key=lambda d: (-(mean_of(d, "f1") or 0),
-                                                  mean_of(d, "paxson_up_bytes") if mean_of(d, "paxson_up_bytes") is not None else last,
                                                   mean_of(d, "net_up_bytes") if mean_of(d, "net_up_bytes") is not None else last, d))
         for rank, d in enumerate(ranked, 1):
             col = lambda key: [_value(c, d, key) for c in completed]
@@ -631,18 +632,17 @@ def render_html(run_dir: Path, state: dict, charts: list) -> Path:
             detected = sum(1 for c in completed if (_value(c, d, "tp") or 0) > 0)
             meter = f"<span class='meter'><i style='width:{100 * (f1 or 0):.0f}%'></i></span>"
             parts.append(f"<tr><td>{rank}</td><td class='l'>{swatch(d)}{e(d)}</td><td>{_fmt(f1)}{meter}</td>"
-                         f"<td>{_bytes(_mean(col('paxson_up_bytes')))}</td><td>{_bytes(_mean(col('net_up_bytes')))}</td>"
+                         f"<td>{_bytes(_mean(col('net_up_bytes')))}</td>"
                          f"<td>{_bytes(_mean(col('traffic_volume_up_bytes')))}</td>"
                          f"<td>{_fmt(_mean(col('precision')))}</td><td>{_fmt(_mean(col('recall')))}</td>"
                          f"<td>{_fmt(_mean(col('fpr')), 5)}</td>"
                          f"<td>{detected} / {len(completed)}</td><td>{sum(v or 0 for v in col('runtime')):.1f} s</td>"
-                         f"<td>{_pct(_mean(col('ulv_percent')))}</td><td>{_pct(_mean(col('paxson_ulv_percent')))}</td>"
+                         f"<td>{_pct(_mean(col('ulv_percent')))}</td>"
                          f"<td>{_pct(_mean(col('dlv_percent')))}</td></tr>")
         parts.append("</table><p class='sub'>Means over the finished configurations, ordered by F1 (higher first), "
-                     "then by the Paxson leak and the net leak (lower first). Paxson leak: upper bound on the bytes the "
-                     "tunnel queries before the alarm can carry; net leak: file bytes before the alarm (DNSExfiltrator "
-                     "mode); leak up: query name bytes before the alarm. The shares at the end relate these to the "
-                     "whole window.</p></div>")
+                     "then by the net leak (lower first). Net leak: bytes that left before the alarm, decoded exactly "
+                     "in DNSExfiltrator windows and bounded by the Paxson bound in tunnel replays; leak up: query name "
+                     "bytes before the alarm. The shares at the end relate these to the whole window.</p></div>")
 
     if completed and detectors:
         parts.append(_config_ranking(completed, detectors, groups))
