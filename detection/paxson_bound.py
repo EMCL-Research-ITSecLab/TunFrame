@@ -302,9 +302,12 @@ def resolve_case(subdomain_case: str, source: str, encoding: Optional[str] = Non
 def query_name(qname: str, case: str) -> str:
     """The name that enters the name stream, see the module docstring.
 
+    A name that would break the ``".."`` separator (leading or trailing dot,
+    an empty label inside) or that starts with a backslash is escaped
+    reversibly (``escape_name()``); every other name is used as is.
+
     Raises:
-        ValueError: If the name would break the ``".."`` separator (leading or
-            trailing dot, or an empty label inside).
+        ValueError: For an unknown case mode.
     """
     qname = _strip_root(qname)
     if case == CASE_KEEP:
@@ -313,9 +316,37 @@ def query_name(qname: str, case: str) -> str:
         name = _EXTRACT(qname).subdomain.lower()
     else:
         raise ValueError(f"unknown case mode {case!r}")
-    if name.startswith(".") or name.endswith(".") or ".." in name:
-        raise ValueError(f"query name {qname!r} has an empty label; the name stream would not be reversible")
+    if name.startswith((".", "\\")) or name.endswith(".") or ".." in name:
+        return escape_name(name)
     return name
+
+
+def escape_name(name: str) -> str:
+    """Reversible form without dots for a name that would break the ``".."`` separator.
+
+    ``"\\"`` + the name with ``\\`` -> ``\\\\`` and ``.`` -> ``\\d``. The
+    result contains no dot and is the only kind of name that starts with a
+    backslash, so the name stream stays splittable and decodable. Only names
+    with non-DNS characters (malformed-name rule) can need it.
+    """
+    return "\\" + name.replace("\\", "\\\\").replace(".", "\\d")
+
+
+def unescape_name(name: str) -> str:
+    """Inverse of ``escape_name()``; names without the leading backslash are returned unchanged."""
+    if not name.startswith("\\"):
+        return name
+    out, i, body = [], 0, name[1:]
+    while i < len(body):
+        if body[i] != "\\":
+            out.append(body[i])
+            i += 1
+        elif i + 1 < len(body) and body[i + 1] in ("\\", "d"):
+            out.append("\\" if body[i + 1] == "\\" else ".")
+            i += 2
+        else:
+            raise ValueError(f"not an escaped name: {name!r}")
+    return "".join(out)
 
 
 def _encode(name: str) -> bytes:

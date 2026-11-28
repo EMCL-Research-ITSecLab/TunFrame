@@ -964,6 +964,20 @@ check("MA1 non-DNS characters raise an alarm for every detector (wartime only)",
       "rule=%s tp=%s fp=%s seen=%s tunnel_q=%s peace_alarms=%s" % (_ma_r[0]['rule_alarms'], _ma_r[0]['tp'],
           sorted(_ma_r[0]['false_positives_list']), [n[:12] for n in _ma_dets[0].seen], _ma_c['tunnel_queries'],
           _pt[0].alarms))
+# MA2: the Paxson bound covers every line that is not dropped: rule-alarm lines (also one whose
+# empty label needs escaping) count, the dropped empty-label line does not; nothing crashes.
+_ma2_lines = [evt(n, ts='2026-11-24T10:00:0%d.000000000Z' % i) for i, n in
+              enumerate(['ok1.tunnel.com', 't\u00e4.tunnel.com', 't\u00e4..x.tunnel.com', 'x..y.tunnel.com', 'ok2.tunnel.com'])]
+ev.wartime_stop_event.clear()
+_ma2 = ev.run_wartime([Never()], gen(_ma2_lines), {'tunnel.com'}, set(), stop_when_all_detected=False,
+                      paxson=main.paxson_window_for({'global': {}}, {'tunnel.com'}, "replay"))
+_ma2_c = _ma2[5]
+check("MA2 Paxson bound includes rule-alarm lines, excludes dropped ones",
+      _ma2_c['paxson_tunnel_queries'] == 4 and _ma2_c['tunnel_queries'] == 4
+      and _ma2_c['dropped_names']['tunnel.com']['reasons'] == {'non-DNS character': 2, 'empty label': 1}
+      and _ma2[0][0]['paxson_up_bytes'] > 0,
+      "paxson queries=%s tunnel queries=%s reasons=%s leak=%s" % (_ma2_c.get('paxson_tunnel_queries'),
+          _ma2_c.get('tunnel_queries'), _ma2_c['dropped_names']['tunnel.com']['reasons'], _ma2[0][0].get('paxson_up_bytes')))
 check("P2 Paxson compressors validated, metrics key known",
       _px_bad == [True, True] and main.config_paxson_compressors({}) == ('deflate', 'bzip2', 'ppmd')
       and main.unknown_config_keys({'metrics': {'paxson': {'compressors': ['ppmd']}}}) == [],

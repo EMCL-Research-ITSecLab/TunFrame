@@ -77,8 +77,8 @@ class DroppedNames:
       dropped for every detector, the ground-truth counts and the Paxson bound.
     * Names with non-DNS characters are dropped as well in peacetime; in
       wartime they raise an alarm on their registered domain for every
-      detector (malformed-name rule, ``auto_alarm``) and are counted, but
-      never reach ``detect()`` or the Paxson bound.
+      detector (malformed-name rule, ``auto_alarm``) and are counted and
+      enter the Paxson bound, but never reach ``detect()``.
 
     This keeps, per registered domain, how many lines were affected, why, and
     a few names as captured, so a run shows afterwards which domains did not
@@ -363,11 +363,14 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
             if rule_alarm:
                 # Malformed-name rule: a name with non-DNS characters (non-ASCII, control
                 # characters, escapes, ...) counts as detected by every detector. The line is
-                # counted above but never reaches detect(), the decoder or the Paxson bound.
+                # counted above and enters the Paxson bound, but never reaches detect() or the decoder.
                 dropped.add(logline, raw_qname, domain, problem, auto_alarm=True)
                 if any([detector.flag_malformed(domain) for detector in detectors]):
                     logger.info(f"[!] {_printable(domain)}: query name with non-DNS characters "
                                 f"({_printable(raw_qname)[:80]}); flagged for all detectors (malformed-name rule)")
+                if paxson is not None and istunnel and not response:
+                    # The alarming line itself never counts as leaked (only allowlisted detectors leak it).
+                    paxson.add_event(logline, raw_qname, domain, _leak_mask(detectors, domain))
             else:
                 chunk = payload.classify(logline) if payload is not None and istunnel else None
                 if chunk is not None:

@@ -70,10 +70,15 @@ class Separator(unittest.TestCase):
         s = pb.encode_streams(stream(["x.com", "a.x.com", "x.com"]), pb.CASE_LOWER)
         self.assertEqual(pb.split_names(s.names), [b"", b"a", b""])
 
-    def test_bad_names_raise(self):
-        for bad in ("a..b.x.com", ".a.x.com", "x.com.."):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                pb.query_name(bad, pb.CASE_KEEP)
+    def test_separator_breaking_names_are_escaped_reversibly(self):
+        names = ["a..b.x.com", ".a.x.com", "x.com..", "\\200b.x.com", "t\u00e4..\\x.x.com", "plain.x.com"]
+        encoded = [pb.query_name(n, pb.CASE_KEEP) for n in names]
+        self.assertEqual(encoded[-1], "plain.x.com")  # normal names stay as they are
+        stream = pb.SEPARATOR.join(pb._encode(e) for e in encoded) + pb.SEPARATOR
+        decoded = [pb.unescape_name(b.decode("utf-8", "surrogateescape")) for b in pb.split_names(stream)]
+        self.assertEqual(decoded, [pb._strip_root(n) for n in names])
+        for e in encoded[:-1]:
+            self.assertNotIn(".", e)
 
 
 class Codepoints(unittest.TestCase):
