@@ -41,6 +41,9 @@ const BENIGN_COLUMNS = [
 const CONFIG_COLUMNS = [
   {key: "mean_net", label: "Mean net leak", fmt: v => TF.fmtBytes(v), evasive: "desc", meter: true,
    title: "bytes that left before the alarm, mean over the detectors: decoded file bytes (DNSExfiltrator) or the Paxson bound (tunnel replay)"},
+  {key: "mean_ulv", label: "Mean ULV %", fmt: pct, evasive: "desc",
+   title: "share of the transfer that left before the alarm (file, or the window's Paxson bound), mean over the detectors"},
+  {key: "min_ulv", label: "Min ULV %", fmt: pct, evasive: "desc", title: "share that left even before the best detector's alarm"},
   {key: "mean_f1", label: "Mean F1", fmt: v => v.toFixed(3), evasive: "asc"},
   {key: "detected", label: "Detected by", evasive: "asc", title: "detectors that flagged a tunneling domain"},
   {key: "paxson", label: "Paxson bound", fmt: v => TF.fmtBytes(v), evasive: "desc",
@@ -50,9 +53,6 @@ const CONFIG_COLUMNS = [
   {key: "file", label: "File", fmt: v => TF.fmtBytes(v), evasive: "desc", title: "file size the tool announced"},
   {key: "tunnel_queries", label: "Tunnel q.", fmt: v => TF.fmtCompact(v), evasive: "desc"},
   {key: "duration", label: "Window", fmt: v => TF.fmtDuration(v), evasive: "desc", title: "length of the configuration's window"},
-  {key: "mean_ulv", label: "Mean ULV %", fmt: pct, evasive: "desc",
-   title: "share of the file that left before the alarm, mean over the detectors"},
-  {key: "min_ulv", label: "Min ULV %", fmt: pct, evasive: "desc", title: "share that left even before the best detector's alarm"},
 ];
 // Paxson ranking columns: one row per tunnel domain and window (dataset_statistics.paxson_by_domain).
 const PAXSON_COLUMNS = [
@@ -75,6 +75,8 @@ const RANK_COLUMNS = [
   {key: "f1", label: "Mean F1", fmt: v => v.toFixed(3), meter: 1},
   {key: "net_up_bytes", label: "Net leak", fmt: TF.fmtBytes, lower: true,
    title: "bytes that left before the alarm: decoded file bytes (DNSExfiltrator) or the Paxson bound (tunnel replay)"},
+  {key: "ulv_percent", label: "ULV %", fmt: pct, lower: true, meter: 100,
+   title: "net leak over the whole transfer of the window (file size, or the window's Paxson bound)"},
   {key: "traffic_volume_up_bytes", label: "Leak up (raw)", fmt: TF.fmtBytes, lower: true,
    title: "query name bytes of the tunnel queries before the alarm"},
   {key: "precision", label: "Precision", fmt: v => v.toFixed(3)},
@@ -82,8 +84,7 @@ const RANK_COLUMNS = [
   {key: "fpr", label: "FPR", fmt: v => v.toPrecision(3), lower: true},
   {key: "detected", label: "Detected"},
   {key: "runtime", label: "Runtime", fmt: v => `${v.toFixed(1)} s`, lower: true},
-  {key: "ulv_percent", label: "ULV %", fmt: pct, lower: true, title: "net leak over the whole transfer of the window"},
-  {key: "dlv_percent", label: "DLV %", fmt: pct, lower: true},
+  {key: "dlv_percent", label: "DLV %", fmt: pct, lower: true, title: "share of the tunnel's answer bytes before the alarm"},
 ];
 const axisFmt = m => m.axis || (m.max === 1 ? (v => v.toFixed(1)) : TF.fmtCompact);
 // Resource series keep their color across runs: color follows the entity.
@@ -107,6 +108,7 @@ const state = {
   configSort: {key: "mean_net", dir: "desc"},   // configuration ranking: most exfiltrated bytes first
   paxsonSort: {key: "I", dir: "desc"},           // Paxson ranking: largest bound first
   tradeoff: {y: "net_up_bytes", mode: "means"},  // leakage over false alarms
+  detLeak: "bytes",                              // detector view leak chart: "bytes" or "share"
   compare: {mode: "detectors", a: {}, b: {}, metric: "f1"},  // compare card; a/b remembered per mode
   showTable: false, lastControlId: null, timer: null,
   followLatest: true,   // switch to a newly started run unless an older run was picked
@@ -574,7 +576,7 @@ function renderWartimeRanking() {
   $("det-kpis").innerHTML = kpi("Mean F1", show(mean(det, "f1"), v => v.toFixed(3)))
     + kpi("Mean recall", show(mean(det, "recall"), v => v.toFixed(3)))
     + kpi("Mean FPR", show(mean(det, "fpr"), v => v.toPrecision(3)))
-    + kpi("Mean net leak", show(mean(det, "net_up_bytes"), TF.fmtBytes))
+    + kpi("Mean net leak · ULV %", `${show(mean(det, "net_up_bytes"), TF.fmtBytes)} · ${show(mean(det, "ulv_percent"), pct)}`)
     + kpi("Detected", `${detected(det)} / ${configs.length}`)
     + kpi("Time per line", show(mean(det, "avg_process_time_ms"), v => `${v.toPrecision(2)} ms`));
   const PRF = ["Precision", "Recall", "F1"], LEAK = ["Net leak", "Leak up (raw)"];
@@ -583,7 +585,15 @@ function renderWartimeRanking() {
     colorOf: n => TF.series(PRF.indexOf(n)),
     groups: configs.map(c => ({name: c.name, values: {Precision: valueOf(c, det, "precision"), Recall: valueOf(c, det, "recall"), F1: valueOf(c, det, "f1")}})),
   });
-  TF.bars($("chart-det-leak"), {
+  // Leaked before the alarm: absolute bytes, or the shares of the whole transfer (ULV %, DLV %).
+  const SHARE = ["ULV %", "DLV %"], shares = state.detLeak === "share";
+  $("det-leak-mode").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", b.dataset.leak === state.detLeak));
+  TF.bars($("chart-det-leak"), shares ? {
+    label: `Share leaked before the alarm of ${det}`, yMax: 100, yFmt: pct0, seriesNames: SHARE, sections,
+    colorOf: n => TF.series(SHARE.indexOf(n)),
+    groups: configs.map(c => ({name: c.name, values: {"ULV %": valueOf(c, det, "ulv_percent"),
+      "DLV %": valueOf(c, det, "dlv_percent")}})),
+  } : {
     label: `Bytes leaked before the alarm of ${det}`, yFmt: TF.fmtBytes, seriesNames: LEAK, sections,
     colorOf: n => TF.series(LEAK.indexOf(n)),
     groups: configs.map(c => ({name: c.name, values: {"Net leak": valueOf(c, det, "net_up_bytes"),
@@ -925,13 +935,14 @@ function renderPaxsonRanking() {
 const COMPARE_METRICS = [
   {key: "f1", label: "F1", better: "higher", fmt: v => v.toFixed(3), axis: v => v.toFixed(1), max: 1},
   {key: "net_up_bytes", label: "Net leak", better: "lower", fmt: TF.fmtBytes},
+  {key: "ulv_percent", label: "ULV %", better: "lower", fmt: pct, axis: pct0, max: 100},
   {key: "precision", label: "Precision", better: "higher", fmt: v => v.toFixed(3), axis: v => v.toFixed(1), max: 1},
   {key: "recall", label: "Recall", better: "higher", fmt: v => v.toFixed(3), axis: v => v.toFixed(1), max: 1},
   {key: "fpr", label: "FPR", better: "lower", fmt: v => v.toPrecision(3), detectorsOnly: true},
   {key: "runtime", label: "Runtime", better: "lower", fmt: v => `${v.toFixed(1)} s`, detectorsOnly: true},
 ];
 // Columns of the per-row table (a subset, to keep it readable).
-const COMPARE_TABLE = ["f1", "net_up_bytes", "recall", "fpr"];
+const COMPARE_TABLE = ["f1", "net_up_bytes", "ulv_percent", "recall", "fpr"];
 
 // "a", "b" or null (tie or a value missing) for the side that is better for the detector.
 function betterSide(m, va, vb) {
@@ -1159,6 +1170,11 @@ $("config-rank").addEventListener("click", ev => {
   const col = CONFIG_COLUMNS.find(c => c.key === b.dataset.csort), same = state.configSort.key === col.key;
   state.configSort = {key: col.key, dir: same ? (state.configSort.dir === "asc" ? "desc" : "asc") : col.evasive};
   if (state.run) renderConfigRanking();
+});
+$("det-leak-mode").addEventListener("click", ev => {
+  const b = ev.target.closest("button[data-leak]"); if (!b) return;
+  state.detLeak = b.dataset.leak;
+  if (state.run) renderDetectors();
 });
 $("cmp-mode").addEventListener("click", ev => {
   const b = ev.target.closest("button[data-mode]"); if (!b) return;

@@ -99,7 +99,10 @@
       <div class="mini-kpis" id="det-kpis"></div>
       <div class="subgrid">
         <div><h3>Precision, recall and F1 by configuration</h3><div class="chart" id="chart-det-prf"></div></div>
-        <div><h3>Bytes leaked before the alarm <span class="muted small">lower is better</span></h3><div class="chart" id="chart-det-leak"></div></div>
+        <div><h3>Leaked before the alarm <span class="muted small">lower is better</span><span class="spacer"></span>
+          <span role="group" aria-label="Leak measure" id="det-leak-mode" class="seg">
+            <button data-leak="bytes" aria-pressed="true">Bytes</button><button data-leak="share" aria-pressed="false">Share</button></span></h3>
+          <div class="chart" id="chart-det-leak"></div></div>
       </div>
       <h3>Per configuration</h3>
       <div class="table-wrap"><table id="det-table"></table></div>
