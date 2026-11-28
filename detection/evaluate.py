@@ -111,7 +111,9 @@ class DroppedNames:
     def log_summary(self, phase: str) -> None:
         if not self.lines:
             return
-        top = ", ".join(f"{d} ({e['lines']}{', tunnel' if e['tunnel'] else ''})"
+        # The names come from the traffic: escape control characters so they cannot drive the terminal.
+        safe = lambda text: "".join(c if c.isprintable() else f"\\x{ord(c):02x}" for c in str(text))
+        top = ", ".join(f"{safe(d)} ({e['lines']}{', tunnel' if e['tunnel'] else ''})"
                         for d, e in list(self.as_counts()["dropped_names"].items())[:10])
         more = f", +{len(self.by_domain) - 10} more" if len(self.by_domain) > 10 else ""
         log = logger.warning if self.tunnel_lines else logger.info

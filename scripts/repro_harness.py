@@ -827,6 +827,24 @@ check("TD1 durations as 20m / 5h / 1h30m",
       and _pd('until finished', allow_until_finished=True) is None and _pd(0, allow_zero=True) == 0.0
       and main.benign_window_duration({'timing': {'benign_only_duration': '30m'}}) == 1800.0,
       "ok=%s bad=%s" % (_pd_ok, _pd_bad))
+# SEC1: config values that reach timers, JSON, a shell or the console are validated: no nan/inf or
+# out-of-range durations, no non-ASCII digits or repeated units, no option-like or escaping pcap
+# names, numeric rates and factors only; the replay command quotes and prefixes its arguments.
+_s1_dur = [_pd(v) for v in ('nan', 'inf', '1e309', float('inf'), float('nan'), '\u0661\u0662', '\uff11\uff12m',
+                             '5h 5h', '0.0001s', '31 days', '1e5', '+5', 'x' * 70)]
+def _rej(f, v):
+    try:
+        f(v, 'k'); return False
+    except ValueError:
+        return True
+_s1_pcap = [_rej(main.validate_pcap_name, v) for v in ('-K', '--help', '../x.pcap', '/etc/passwd', 'a\nb', '')]
+_s1_pps = [_rej(main.parse_pps, v) for v in ('10; touch /tmp/x', -1, float('inf'), True)]
+_s1_fac = [_rej(main.parse_expansion_factor, v) for v in (0, -1, 'x', float('nan'))]
+check("SEC1 hostile timing, pcap, pps and factor values rejected",
+      _s1_dur == ['error'] * 13 and all(_s1_pcap) and all(_s1_pps) and all(_s1_fac)
+      and main.replay_path('a.pcap') == './a.pcap' and main.validate_pcap_name('sub/a.pcap', 'k') == 'sub/a.pcap'
+      and main.parse_pps(0, 'k') is None and main.parse_duration('720h', 'k') == 2592000.0,
+      "durations=%s pcap=%s pps=%s factor=%s" % (_s1_dur, _s1_pcap, _s1_pps, _s1_fac))
 check("UF0 replay and DNSExfiltrator window durations split, default wartime_duration",
       _uf_split == (120.0, None, 180.0, None, []), "replay/dnsexfil durations: %s" % (_uf_split,))
 check("UF1 until_finished: parsed, no timer, finish reasons, no all-detected stop",

@@ -20,6 +20,7 @@ import time
 import json
 import re
 import shlex
+import math
 import yaml
 from pathlib import Path, PurePosixPath
 import sys
@@ -328,16 +329,24 @@ def _replay_logfile(label: str) -> str:
     return f"{REPLAY_LOG_DIR}/{label}.log"
 
 
+def replay_path(pcap: str) -> str:
+    """The pcap argument tcpreplay gets: relative to /app (traffic.pcap_path), never option-like."""
+    return pcap if pcap.startswith("./") else f"./{pcap}"
+
+
 def managed_replay_start(label: str, pcap: str, pps) -> None:
     """Start a tcpreplay in the replayer container, detached, capturing its stats."""
     if not pcap:
         logger.warning(f"[-] Skipping {label} replay (no pcap)")
         return
-    rate = "" if (pps is None or pps <= 0) else f"--pps={pps} "
+    # Values are validated at setup (parse_pps, validate_pcap_name); quote them anyway, they go
+    # through a shell. "./" keeps a pcap name from ever being read as a tcpreplay option.
+    valid_rate = isinstance(pps, (int, float)) and not isinstance(pps, bool) and math.isfinite(pps) and pps > 0
+    rate = f"--pps={shlex.quote(str(pps))} " if valid_rate else ""
     logfile = _replay_logfile(label)
     inner = (
         f"mkdir -p {REPLAY_LOG_DIR} && cd /app && "
-        f"exec tcpreplay {rate}-i replay0 {shlex.quote(pcap)} > {shlex.quote(logfile)} 2>&1"
+        f"exec tcpreplay {rate}-i replay0 {shlex.quote(replay_path(pcap))} > {shlex.quote(logfile)} 2>&1"
     )
     rate_desc = "original speed" if not rate else f"{pps} PPS"
     logger.info(f"[+] Starting {label} replay ({rate_desc}) from {pcap}")
@@ -461,7 +470,7 @@ def config_expansion_factor(config: dict) -> float:
         float: Expansion factor (1.0 for an unknown encoding, with a warning).
     """
     if config.get('expansion_factor') is not None:
-        return float(config['expansion_factor'])
+        return parse_expansion_factor(config['expansion_factor'], f"dnsexfiltrator {config.get('name', '')}.expansion_factor")
     encoding = str(config.get('encoding', '')).lower()
     if encoding not in ENCODING_EXPANSION_FACTORS:
         logger.warning(f"[!] Unknown encoding '{encoding}', using expansion factor 1.0")
@@ -636,7 +645,7 @@ def replay_end_watcher(pcap: str, settle_seconds: float = 2.0) -> ProcessEndWatc
             logger.warning(f"[!] tcpreplay of {pcap} exited without statistics; ending the window. "
                            f"Its output: {(res.stdout or res.stderr or '').strip()[-300:]}")
             finish_window("replay_ended")
-    return ProcessEndWatcher("pcap-replayer", f"replay0 {re.escape(pcap)}", on_end)
+    return ProcessEndWatcher("pcap-replayer", f"replay0 {re.escape(replay_path(pcap))}", on_end)
 
 
 def client_end_watcher(grace_seconds: float = 6.0) -> ProcessEndWatcher:
@@ -674,6 +683,50 @@ REPLAY_WINDOW = "tunnel_replay"  # name of the tunnel pcap replay window and its
 REPLAY_ENTRY_KEYS = {"name", "pcap", "tunneling_domains", "pps", "expansion_factor"}
 
 
+def validate_pcap_name(value, key: str) -> str:
+    """Return a pcap name that stays inside ``traffic.pcap_path`` and cannot act as a tcpreplay option.
+
+    A file name or relative path below ``traffic.pcap_path``: not absolute, no
+    ``..``, not starting with ``-``, printable characters only.
+
+    Raises:
+        ValueError: Otherwise.
+    """
+    name = value.strip() if isinstance(value, str) else ""
+    parts = PurePosixPath(name).parts
+    if (not name or len(name) > 255 or not name.isprintable() or name.startswith(("-", "/", "~"))
+            or "\\" in name or ".." in parts):
+        raise ValueError(f"{key} must be a pcap file name inside traffic.pcap_path (no absolute path, no '..', "
+                         f"not starting with '-'); got {value!r}")
+    return name
+
+
+def parse_pps(value, key: str):
+    """Replay rate: ``None`` (unset or 0: original timing) or a positive finite number of packets per second.
+
+    Raises:
+        ValueError: For anything else (text, negative, ``nan``/``inf``).
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{key} must be a number of packets per second (0 or unset: original timing); got {value!r}")
+    return value or None
+
+
+def parse_expansion_factor(value, key: str) -> float:
+    """Expansion factor: unset means 1; otherwise a finite number > 0.
+
+    Raises:
+        ValueError: For anything else.
+    """
+    if value is None:
+        return 1.0
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{key} must be a number > 0; got {value!r}")
+    return float(value)
+
+
 def get_tunnel_replays(cfg: dict) -> list:
     """Return the tunnel pcap replays of the run, one window each, in configured order.
 
@@ -698,8 +751,8 @@ def get_tunnel_replays(cfg: dict) -> list:
     if not cfg_safe_get(cfg, ["traffic", "tunnel", "replay"], False):
         return []
     tunnel = cfg_safe_get(cfg, ["traffic", "tunnel"], {}) or {}
-    default_pps = tunnel.get("pps")
-    default_factor = tunnel.get("expansion_factor")
+    default_pps = parse_pps(tunnel.get("pps"), "traffic.tunnel.pps")
+    default_factor = parse_expansion_factor(tunnel.get("expansion_factor"), "traffic.tunnel.expansion_factor")
     entries = tunnel.get("pcaps")
     if entries is not None:
         if tunnel.get("pcap") or tunnel.get("tunneling_domains"):
@@ -718,20 +771,23 @@ def get_tunnel_replays(cfg: dict) -> list:
         unknown = sorted(set(entry) - REPLAY_ENTRY_KEYS)
         if unknown:
             raise ValueError(f"{where}: unknown key(s) {', '.join(unknown)}; allowed: {', '.join(sorted(REPLAY_ENTRY_KEYS))}")
-        pcap = str(entry.get("pcap") or "").strip()
-        if not pcap:
+        if not entry.get("pcap"):
             raise ValueError(f"{where} needs a pcap (the tunnel pcap to replay)")
+        pcap = validate_pcap_name(entry.get("pcap"), f"{where}.pcap")
         domains = normalize_tunneling_domains(entry.get("tunneling_domains") or [])
         if not domains:
             raise ValueError(f"{where} needs tunneling_domains (the tunnel domains in {pcap})")
         name = str(entry.get("name") or f"{REPLAY_WINDOW}_{Path(pcap).stem}").strip()
+        if not name.isprintable() or len(name) > 120:
+            raise ValueError(f"{where}.name must be printable text of at most 120 characters; got {name!r}")
         if name in names:
             raise ValueError(f"Two tunnel replays are named '{name}'; give them distinct names")
         names.add(name)
         replays.append({
             "name": name, "pcap": pcap, "tunneling_domains": domains,
-            "pps": entry.get("pps", default_pps),
-            "expansion_factor": float(entry.get("expansion_factor", default_factor) or 1),
+            "pps": parse_pps(entry["pps"], f"{where}.pps") if "pps" in entry else default_pps,
+            "expansion_factor": (parse_expansion_factor(entry["expansion_factor"], f"{where}.expansion_factor")
+                                 if "expansion_factor" in entry else default_factor),
         })
     return replays
 
@@ -749,7 +805,11 @@ WINDOW_DURATION_KEYS = {"wartime": "wartime_duration", "replay": "replay_duratio
 _DURATION_UNITS = {"h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
                    "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
                    "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1}
-_DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)\s*([a-z]+)")
+# ASCII only (\d would also match other scripts' digits); a plain number is digits with an optional fraction.
+_DURATION_PART = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*([a-z]+)", re.ASCII)
+_DURATION_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+)?", re.ASCII)
+DURATION_MIN_SECONDS = 1             # a non-zero duration must be at least this long
+DURATION_MAX_SECONDS = 30 * 86400    # and at most 30 days (timers, JSON and the dashboard stay finite)
 
 
 def parse_duration(value, key: str, *, allow_until_finished: bool = False, allow_zero: bool = False):
@@ -760,29 +820,45 @@ def parse_duration(value, key: str, *, allow_until_finished: bool = False, allow
     (units h/hr/hours, m/min/minutes, s/sec/seconds, combinable), and with
     ``allow_until_finished`` the word ``until_finished`` (returns ``None``).
 
+    The result is a finite number of seconds: 0 (only with ``allow_zero``) or
+    between ``DURATION_MIN_SECONDS`` and ``DURATION_MAX_SECONDS``. Text must be
+    ASCII, at most 64 characters, and name each unit at most once.
+
     Raises:
-        ValueError: For anything else, a negative value, or 0 unless ``allow_zero``.
+        ValueError: For anything else: other types, ``nan``/``inf``, negative
+            or out-of-range values, unknown or repeated units, 0 unless ``allow_zero``.
     """
     hint = "e.g. 20m, 5h, 1h30m or a number of minutes" + (f", or '{UNTIL_FINISHED}'" if allow_until_finished else "")
-    if isinstance(value, bool) or value is None:
-        raise ValueError(f"timing.{key} must be a duration ({hint}); got {value!r}")
-    if isinstance(value, (int, float)):
-        seconds = float(value) * 60
-    else:
-        text = str(value).strip().lower()
+    error = ValueError(f"timing.{key} must be a duration ({hint}); got {value!r}")
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise error
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if len(text) > 64 or not text.isascii():
+            raise error
         if allow_until_finished and text.replace(" ", "_").replace("-", "_") == UNTIL_FINISHED:
             return None
-        try:
+        if _DURATION_NUMBER.fullmatch(text):
             seconds = float(text) * 60
-        except ValueError:
+        else:
             compact = text.replace(",", " ")
             parts = _DURATION_PART.findall(compact)
-            if (not parts or _DURATION_PART.sub("", compact).strip()
-                    or any(unit not in _DURATION_UNITS for _, unit in parts)):
-                raise ValueError(f"timing.{key} must be a duration ({hint}); got {value!r}") from None
-            seconds = sum(float(n) * _DURATION_UNITS[unit] for n, unit in parts)
-    if seconds < 0 or (seconds == 0 and not allow_zero):
-        raise ValueError(f"timing.{key} must be {'>= 0' if allow_zero else '> 0'} ({hint}); got {value!r}")
+            units = [_DURATION_UNITS.get(unit) for _, unit in parts]
+            if (not parts or _DURATION_PART.sub("", compact).strip() or None in units
+                    or len(set(units)) != len(units)):
+                raise error
+            seconds = sum(float(n) * u for (n, _), u in zip(parts, units))
+    else:
+        seconds = float(value) * 60
+    if not math.isfinite(seconds) or seconds < 0:
+        raise error
+    if seconds == 0:
+        if allow_zero:
+            return 0.0
+        raise ValueError(f"timing.{key} must be longer than 0 ({hint}); got {value!r}")
+    if not DURATION_MIN_SECONDS <= seconds <= DURATION_MAX_SECONDS:
+        raise ValueError(f"timing.{key} must lie between {DURATION_MIN_SECONDS} s and "
+                         f"{DURATION_MAX_SECONDS // 86400} days; got {value!r}")
     return seconds
 
 
@@ -1611,6 +1687,13 @@ def run_setup(cfg: dict):
     # Fail fast (before DNS configs are generated) unless every entry is an eTLD+1.
     replays = get_tunnel_replays(cfg)
     replay_active = bool(replays)
+    # Values that reach tcpreplay through a shell or the metrics: validate them before anything starts.
+    benign_pcap_name = cfg_safe_get(cfg, ["traffic", "benign", "pcap"])
+    if cfg_safe_get(cfg, ["traffic", "benign", "enabled"], False) and benign_pcap_name:
+        validate_pcap_name(benign_pcap_name, "traffic.benign.pcap")
+    parse_pps(cfg_safe_get(cfg, ["traffic", "benign", "pps"]), "traffic.benign.pps")
+    parse_pps(cfg_safe_get(cfg, ["traffic", "tunnel", "pps"]), "traffic.tunnel.pps")
+    parse_expansion_factor(cfg_safe_get(cfg, ["traffic", "tunnel", "expansion_factor"]), "traffic.tunnel.expansion_factor")
     replay_domains = []
     for replay in replays:
         replay_domains += [d for d in replay["tunneling_domains"] if d not in replay_domains]
@@ -1636,9 +1719,11 @@ def run_setup(cfg: dict):
     dnsexfil_configs = get_dnsexfiltrator_configs(cfg)
     # Only DNSExfiltrator domains are routed to the tunnel server (BIND configs).
     routed_domains = validate_dnsexfil_domains(dnsexfil_configs)
-    # Paxson bound: letter case must be decidable for every configuration (raises otherwise).
+    # Paxson bound: letter case must be decidable for every configuration (raises otherwise);
+    # explicit expansion factors must be numbers > 0.
     for c in dnsexfil_configs:
         window_case(c.get('domains') or [], subdomain_case, "dnsexfiltrator", c.get('encoding'))
+        config_expansion_factor(c)
     # Every known tunnel domain: ground truth of the replay window, peacetime and
     # benign-only warnings, tunnel marking in the live metrics.
     tunneling_domains = replay_domains + [d for d in routed_domains if d not in replay_domains]
@@ -2033,7 +2118,8 @@ def run_wartime_phase(
         pcap = replay["pcap"] if tunnel_pcap else tunneling_pcap
         pps = replay["pps"] if tunnel_pcap else tunneling_pps
         factor = (replay["expansion_factor"] if tunnel_pcap
-                  else float(cfg_safe_get(cfg, ['traffic', 'tunnel', 'expansion_factor'], 1) or 1))
+                  else parse_expansion_factor(cfg_safe_get(cfg, ['traffic', 'tunnel', 'expansion_factor']),
+                                              "traffic.tunnel.expansion_factor"))
         if benign:
             logger.info(f"[+] Benign-only window started (no tunnel traffic): running for {format_duration(duration)}...")
         elif tunnel_pcap:

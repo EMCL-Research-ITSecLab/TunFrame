@@ -1,6 +1,6 @@
 # Configuration
 
-All settings are in `config.yaml` in the project root (not versioned); [`example_config.yaml`](../example_config.yaml) is a complete template. Durations (the `timing` keys) are written as `20m`, `5h`, `90s`, `1h30m`, `1.5h` or `2 hours 15 min` (units h/hr/hours, m/min/minutes, s/sec/seconds, combinable); a plain number means minutes. Relative paths are resolved against the directory of `config.yaml`, except `traffic.pcap_path`, which is relative to the project root.
+All settings are in `config.yaml` in the project root (not versioned); [`example_config.yaml`](../example_config.yaml) is a complete template. Durations (the `timing` keys) are written as `20m`, `5h`, `90s`, `1h30m`, `1.5h` or `2 hours 15 min` (units h/hr/hours, m/min/minutes, s/sec/seconds, each at most once); a plain number means minutes. A duration is 0 (only where that disables something) or between 1 second and 30 days. Relative paths are resolved against the directory of `config.yaml`, except `traffic.pcap_path`, which is relative to the project root.
 
 ## Global
 
@@ -133,7 +133,7 @@ The configurations run in the order baseline, sweeps, profiles; the dashboard gr
 The run aborts before any container starts when
 
 - a renamed key is set: `timing.duration` (use `timing.wartime_duration`), `detector.names` (use `detectors.active`),
-- a `timing` value is not a duration (or, for the window lengths, `until_finished`), a window length is 0 or negative, `timing.wartime_duration` is `until_finished` with no tunnel replay and no DNSExfiltrator (nothing could finish), or `timing.dnsexfiltrator_duration` is `until_finished` together with `dnsexfiltrator.stop_on_transfer_complete: false`,
+- a `timing` value is not a duration (or, for the window lengths, `until_finished`): e.g. `nan`, `inf`, a negative value, more than 30 days, less than 1 second, non-ASCII digits or a repeated unit (`5h 5h`); a window length is 0, `timing.wartime_duration` is `until_finished` with no tunnel replay and no DNSExfiltrator (nothing could finish), or `timing.dnsexfiltrator_duration` is `until_finished` together with `dnsexfiltrator.stop_on_transfer_complete: false`,
 - `traffic.tunnel.replay` is set without `traffic.tunnel.tunneling_domains` (single `pcap`) or an entry of `traffic.tunnel.pcaps` lacks `pcap` or `tunneling_domains`, both forms are used at once, an entry has an unknown key, two replays get the same window name, or a tunneling domain is not a registered domain,
 - a DNSExfiltrator configuration has no domains or a domain that is not a registered domain,
 - a DNSExfiltrator block uses an unknown parameter, a sweep an unknown `parameter`, or a `domain_count` outside 1 to the size of its domain list,
@@ -142,6 +142,7 @@ The run aborts before any container starts when
 - a DNSExfiltrator configuration is named `benign_only` (with a benign-only window) or `tunnel_replay` (with a tunnel replay),
 - a detector listed in `detectors.active` is missing or fails to load,
 - the global allowlist file does not exist,
+- a pcap name (`traffic.benign.pcap`, `traffic.tunnel.pcap`, an entry of `traffic.tunnel.pcaps`) is not a file name or relative path inside `traffic.pcap_path` (absolute, containing `..`, starting with `-`, or with control characters), a `pps` is not a number ≥ 0, or an `expansion_factor` is not a number > 0,
 - `metrics.paxson.compressors` is empty or names an unknown compressor, or the letter case of a DNSExfiltrator configuration cannot be decided for the Paxson bound (unknown encoding).
 
 The keys `traffic.tunnel.tunnel_server_ip` (no longer needed: the DNSExfiltrator domains always go to the server container, `192.168.4.4`), `traffic.wildcard` (wildcard pcaps are no longer supported; merge such traffic into the benign pcap), `traffic.tunnel.docker`, `traffic.tunnel.toolname` and `allowlist.local_allowlist_dir` are ignored with a warning. Any other key that TunFrame does not read (usually a typo such as `timing.wartime_duraton`) is ignored with a warning too, so check the start of the console log.
