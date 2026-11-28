@@ -445,7 +445,6 @@ class PaxsonWindow:
     case_by_domain: dict
     one_transfer: bool = False
     compressors: tuple = DEFAULT_COMPRESSORS
-    invalid_fqdn_queries: int = 0
     _groups: dict = field(default_factory=dict)
 
     def add(self, query: Query, domain: str, leaked_mask: int) -> None:
@@ -511,7 +510,6 @@ class PaxsonWindow:
             "paxson_by_domain": by_domain,
             "paxson_groups": [g.as_dict() for g in groups],
             "paxson_one_transfer": self.one_transfer,
-            "paxson_invalid_fqdn_queries": self.invalid_fqdn_queries,
             "tunnel_active_seconds": round(active, 3),
             "exfil_rate_bytes_per_s": rate,
         }

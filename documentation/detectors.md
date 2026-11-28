@@ -27,7 +27,7 @@ Registered domains are computed with `tldextract` against the ICANN section of t
 
 ### What reaches `detect()`
 
-Events without a query name or with an invalid name are skipped for all detectors. For every other line, per detector:
+Events without a query name are skipped for all detectors. Lines whose query name breaks the DNS name rules (no valid FQDN per the `fqdn` package, e.g. an underscore or an over-long label, or no registered domain) are **dropped** as malformed: for every detector, the ground-truth counts and the Paxson bound. Each phase records them per registered domain, with the broken rules and a few names as captured, in the window file (`dataset_statistics.dropped_names`, see [Output](output.md#window-files)) and as one summary line in the run log, so a run shows afterwards which domains did not match the rules. For every other line, per detector:
 
 1. If its registered domain is in the detector's **allowlist**, `detect()` is not called. Tunnel traffic skipped this way is counted separately (`allowlisted_tunnel_*`) and counts as leaked.
 2. If the detector has **already flagged** the domain in the current phase, `detect()` is not called either; the decision for that domain is final (counted as `alarmed_lines_skipped`).
@@ -100,7 +100,7 @@ Queries are grouped per client and registered domain (eTLD+1) and sorted by capt
 | DNSExfiltrator window, encoding `base32`, `base32map` or `hex` | lowercase | The client lowercases every query |
 | Tunnel replay, benign traffic, `subdomain_case` `preserve`, `lowercase` or `uppercase` | keep | The encoding of a recorded tool is unknown; `lowercase` and `uppercase` only change the defender's log view |
 
-With case kept, the name is the whole query name as captured, because the case of the registered domain itself carries information; lowercased, it is the query name minus the registered domain. A DNSExfiltrator configuration whose case cannot be decided aborts the run at setup. The metric reads names as captured, before `global.subdomain_case` rewrites them for the detectors, and also counts tunnel queries whose names are no valid FQDN (they never reach a detector, but the attacker receives them).
+With case kept, the name is the whole query name as captured, because the case of the registered domain itself carries information; lowercased, it is the query name minus the registered domain. A DNSExfiltrator configuration whose case cannot be decided aborts the run at setup. The metric reads names as captured, before `global.subdomain_case` rewrites them for the detectors. Lines with malformed names are dropped for it exactly as for the detectors (see [What reaches `detect()`](#what-reaches-detect)).
 
 The window file stores the statistics per domain and per group in `dataset_statistics` and the parameters, library versions and the case decision with its reason in `metadata.paxson_bound` (see [Output](output.md#window-files)).
 

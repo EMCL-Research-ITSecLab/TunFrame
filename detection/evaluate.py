@@ -60,6 +60,65 @@ def save_results(results_file: str, results: list, metadata: dict) -> None:
     logger.info(f"[+] Results saved to {results_file}")
 
 
+class DroppedNames:
+    """Lines dropped because their query name breaks the DNS name rules.
+
+    A line is dropped (for every detector, the ground-truth counts and the
+    Paxson bound) when its query name is no valid FQDN (``validate_fqdn``:
+    label syntax and lengths) or has no registered domain (eTLD+1). This
+    keeps, per registered domain, how many lines were dropped, why, and a few
+    names as captured, so a run shows afterwards which domains did not match
+    the rules. ``log_summary()`` writes one line per phase to the run log.
+    """
+    NO_DOMAIN = "(no registered domain)"
+    MAX_DOMAINS = 1000   # further domains are only counted (other_domains_lines)
+    MAX_EXAMPLES = 5     # distinct names kept per domain
+
+    def __init__(self, tunneling_domains=()):
+        self.tunneling_domains = set(tunneling_domains)
+        self.lines = self.queries = self.tunnel_lines = self.other_domains_lines = 0
+        self.by_domain = {}
+
+    def add(self, logline: dict, qname, domain: str, valid_fqdn: bool) -> None:
+        response = is_response(logline)
+        tunnel = bool(domain) and domain in self.tunneling_domains
+        self.lines += 1
+        self.queries += not response
+        self.tunnel_lines += tunnel
+        key = domain or self.NO_DOMAIN
+        entry = self.by_domain.get(key)
+        if entry is None:
+            if len(self.by_domain) >= self.MAX_DOMAINS:
+                self.other_domains_lines += 1
+                return
+            entry = self.by_domain[key] = {"lines": 0, "queries": 0, "tunnel": tunnel, "reasons": {}, "examples": []}
+        entry["lines"] += 1
+        entry["queries"] += not response
+        # Every rule the name breaks is counted (a name can break both).
+        for reason, broken in (("invalid FQDN", not valid_fqdn), ("no registered domain", not domain)):
+            if broken:
+                entry["reasons"][reason] = entry["reasons"].get(reason, 0) + 1
+        if qname not in entry["examples"] and len(entry["examples"]) < self.MAX_EXAMPLES:
+            entry["examples"].append(qname)
+
+    def as_counts(self) -> dict:
+        """Fields for ``dataset_statistics`` (domains with the most dropped lines first)."""
+        ordered = dict(sorted(self.by_domain.items(), key=lambda kv: (not kv[1]["tunnel"], -kv[1]["lines"], kv[0])))
+        return {"dropped_lines": self.lines, "dropped_queries": self.queries,
+                "dropped_tunnel_lines": self.tunnel_lines, "dropped_other_domains_lines": self.other_domains_lines,
+                "dropped_names": ordered}
+
+    def log_summary(self, phase: str) -> None:
+        if not self.lines:
+            return
+        top = ", ".join(f"{d} ({e['lines']}{', tunnel' if e['tunnel'] else ''})"
+                        for d, e in list(self.as_counts()["dropped_names"].items())[:10])
+        more = f", +{len(self.by_domain) - 10} more" if len(self.by_domain) > 10 else ""
+        log = logger.warning if self.tunnel_lines else logger.info
+        log(f"[!] {phase}: dropped {self.lines} lines with malformed query names ({self.queries} queries, "
+            f"{len(self.by_domain)} domains, {self.tunnel_lines} lines to tunneling domains): {top}{more}")
+
+
 def generate_allowlists(detectors: list, global_allowlist: set) -> None:
     """Generate and assign allowlists to detectors after peacetime."""
     for detector in detectors:
@@ -91,6 +150,7 @@ def _run_peacetime(detectors: list, log_generator, tunneling_domains: set, subdo
     """Peacetime loop; see ``run_peacetime()``."""
     alldomains = set()
     peace_logcount = 0
+    dropped = DroppedNames(tunneling_domains)
     
     # The caller clears peacetime_stop_event before arming the phase timer;
     # clearing it here would swallow a stop that was already signalled.
@@ -104,6 +164,7 @@ def _run_peacetime(detectors: list, log_generator, tunneling_domains: set, subdo
         # Idle poll: the reader yields None so the stop event is re-checked.
         if logline is None:
             continue
+        raw_qname = get_fqdn(logline)  # as captured, for the dropped-name record
         apply_subdomain_case_to_event(logline, subdomain_case)
         # Same guard as run_wartime(): events without a query name are skipped.
         if get_fqdn(logline) is None:
@@ -113,7 +174,9 @@ def _run_peacetime(detectors: list, log_generator, tunneling_domains: set, subdo
         if domain in tunneling_domains:
             logger.warning(f"[!] WARNING! Tunneling domain {domain} seen during peacetime!")
 
-        if not validate_fqdn(logline) or not domain:
+        valid = validate_fqdn(logline)
+        if not valid or not domain:
+            dropped.add(logline, raw_qname, domain, valid)
             logger.debug(f"[!] Invalid FQDN detected: {get_fqdn(logline)}")
             continue
         
@@ -128,7 +191,8 @@ def _run_peacetime(detectors: list, log_generator, tunneling_domains: set, subdo
 
         for detector in detectors:
             detector.process_line(logline, False)
-    
+
+    dropped.log_summary("Peacetime")
     return peace_logcount, alldomains
 
 
@@ -165,10 +229,10 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
             rewritten before anything reads it; ground truth and payload
             accounting compare case-insensitively and are not affected.
         paxson: ``PaxsonWindow`` (``detection/paxson_bound.py``) for the
-            window's tunnel domains, or ``None``. Every tunnel query is added
-            with the query name as captured (before the case rewrite), also
-            when its name is no valid FQDN and the detectors never see it.
-            ``counts`` then gets the window's Paxson statistics and every
+            window's tunnel domains, or ``None``. Every tunnel query that
+            reaches the detectors is added with the query name as captured
+            (before the case rewrite); malformed lines are dropped for it as
+            for the detectors (see ``DroppedNames``). ``counts`` then gets the window's Paxson statistics and every
             result ``paxson_up_bytes`` (bound over the tunnel queries that
             passed before the detector's alarm, summed over the tunnel
             domains), ``paxson_up_bytes_by_domain`` and the window's
@@ -180,6 +244,7 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
         responses). ``alldomains`` is the set of registered domains seen in
         this window. ``counts`` splits lines into ``total_queries``,
         ``total_responses``, ``tunnel_queries`` and ``tunnel_responses``, plus
+        the dropped malformed lines (``DroppedNames.as_counts()``),
         ``interrupted`` (True if Ctrl+C ended the window early) and
         ``stop_reason``: ``transfer_complete``, ``all_detected``, ``timer``,
         ``log_ended``, ``interrupted``, or a reason passed to
@@ -198,6 +263,7 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
         # tunnel_net_up_bytes: file bytes of the unique data chunks in the window.
         counts.update({"tunnel_net_up_bytes": 0, "tunnel_data_queries": 0, "tunnel_init_queries": 0,
                        "tunnel_dilution_queries": 0, "tunnel_retried_queries": 0})
+    dropped = DroppedNames(tunneling_domains)
     window_chunks = set()
     detector_chunks = [set() for _ in detectors]
     detector_net = [0] * len(detectors)
@@ -238,12 +304,10 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
 
             domain = get_registered_domain(logline)
         
-            if not validate_fqdn(logline) or domain == "":
-                # The attacker receives such tunnel queries too, so the Paxson
-                # bound counts them although no detector sees them.
-                if paxson is not None and domain in tunneling_domains and not is_response(logline):
-                    paxson.invalid_fqdn_queries += 1
-                    paxson.add_event(logline, raw_qname, domain, _leak_mask(detectors, domain))
+            valid = validate_fqdn(logline)
+            if not valid or domain == "":
+                # Malformed: dropped for the detectors, the counts and the Paxson bound.
+                dropped.add(logline, raw_qname, domain, valid)
                 logger.debug(f"[!] Invalid FQDN detected: {get_fqdn(logline)}")
                 continue
 
@@ -318,6 +382,8 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
     counts["stop_reason"] = "interrupted" if interrupted else (stop_reason or external or "timer")
     
     seen_tunnels = set([domain for domain, seen in tunneling_domains_seen.items() if seen])
+    counts.update(dropped.as_counts())
+    dropped.log_summary("Wartime window")
     
     if payload is not None:
         counts["exfil_file_bytes"] = payload.announced_size

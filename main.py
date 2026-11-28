@@ -769,9 +769,10 @@ def build_and_save_metadata(
                 "tunnel_net_up_bytes", "tunnel_data_queries", "tunnel_init_queries", "tunnel_dilution_queries",
                 "tunnel_retried_queries", "exfil_file_bytes", "exfil_file_bytes_server", "init_encoding",
                 "source_file_bytes", "net_volume_check", "window_seconds",
-                "paxson_bound_bytes", "paxson_tunnel_queries", "paxson_one_transfer", "paxson_invalid_fqdn_queries",
+                "paxson_bound_bytes", "paxson_tunnel_queries", "paxson_one_transfer",
                 "tunnel_active_seconds", "exfil_rate_bytes_per_s", "net_rate_bytes_per_s", "paxson_net_ratio",
-                "paxson_by_domain", "paxson_groups") if key in counts},
+                "paxson_by_domain", "paxson_groups", "dropped_lines", "dropped_queries", "dropped_tunnel_lines",
+                "dropped_other_domains_lines", "dropped_names") if key in counts},
             "unique_domains": len(alldomains),
             "logfile": str(LOGFILE)
         },

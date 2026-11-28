@@ -761,8 +761,8 @@ check("V5 tunnel_server_ip validated", _v5 == (False, False, True, True, True),
       "4.4+dnsexfil / 5.5 / 5.5+dnsexfil / 10.0.0.1 / nope rejected=%s" % (_v5,))
 
 # P1: Paxson bound wired into run_wartime. The raw (case-preserved) name is measured, a query with an
-# invalid FQDN still counts, the alarming line and later lines do not count for the detector, the rate
-# is the same for all detectors, and the window statistics and metadata reach the window file.
+# invalid FQDN is dropped (and recorded with its domain), the alarming line and later lines do not count
+# for the detector, the rate is the same for all detectors, and the window statistics reach the counts.
 _px_lines = [evt('AbCdEf%02d.tunnel.com' % i, ts='2026-11-24T10:00:%02d.000000000Z' % i) for i in range(10)]
 _px_lines.insert(3, evt('bad_label.tunnel.com', ts='2026-11-24T10:00:02.500000000Z'))
 ev.wartime_stop_event.clear()
@@ -770,15 +770,17 @@ _px_win = main.paxson_window_for({'global': {'subdomain_case': 'lowercase'}}, {'
 _px = ev.run_wartime([Never(), FlagTunnel()], gen(_px_lines), {'tunnel.com'}, set(), paxson=_px_win,
                      subdomain_case='lowercase')
 _pc, (_pn, _pf) = _px[5], _px[0]
-_px_ok = (_pc['paxson_tunnel_queries'] == 11 and _pc['paxson_invalid_fqdn_queries'] == 1
+_px_drop = _pc.get('dropped_names', {}).get('tunnel.com', {})
+_px_ok = (_pc['paxson_tunnel_queries'] == 10 and _pc['dropped_tunnel_lines'] == 1
+          and _px_drop.get('examples') == ['bad_label.tunnel.com'] and _px_drop.get('reasons') == {'invalid FQDN': 1}
           and _pn['paxson_up_bytes'] == _pc['paxson_bound_bytes'] > 0 and _pf['paxson_up_bytes'] == 0
           and _pn['exfil_rate_bytes_per_s'] == _pf['exfil_rate_bytes_per_s'] == _pc['paxson_bound_bytes'] / 9
           and _pc['paxson_groups'][0]['case'] == 'keep' and _pc['paxson_metadata']['case']['tunnel.com']['case'] == 'keep')
 main.add_leak_shares(_px[0], _pc)
 check("P1 Paxson bound per window and detector",
       _px_ok and _pn['paxson_ulv_percent'] == 100.0 and _pf['paxson_ulv_percent'] == 0.0,
-      "queries=%s invalid=%s window=%s never=%s flag=%s rate=%s ulv=%s/%s" % (
-          _pc.get('paxson_tunnel_queries'), _pc.get('paxson_invalid_fqdn_queries'), _pc.get('paxson_bound_bytes'),
+      "queries=%s dropped=%s window=%s never=%s flag=%s rate=%s ulv=%s/%s" % (
+          _pc.get('paxson_tunnel_queries'), _px_drop, _pc.get('paxson_bound_bytes'),
           _pn.get('paxson_up_bytes'), _pf.get('paxson_up_bytes'), _pc.get('exfil_rate_bytes_per_s'),
           _pn.get('paxson_ulv_percent'), _pf.get('paxson_ulv_percent')))
 _px_bad = []
@@ -787,6 +789,18 @@ for _bad in ({'metrics': {'paxson': {'compressors': ['gzip']}}}, {'metrics': {'p
         main.config_paxson_compressors(_bad); _px_bad.append(False)
     except ValueError:
         _px_bad.append(True)
+# N1: malformed names are dropped and recorded per registered domain (also without an eTLD+1).
+ev.wartime_stop_event.clear()
+_dn = ev.run_wartime([Never()], gen([evt('ok.example.com'), evt('bad_x.example.com'), evt('bad_y.example.com'),
+                                     evt('localhost'), evt('bad_z.tunnel.com')]), {'tunnel.com'}, set())[5]
+_dn_names = _dn['dropped_names']
+check("N1 dropped malformed names recorded",
+      (_dn['dropped_lines'], _dn['dropped_tunnel_lines'], _dn['total_queries']) == (4, 1, 1)
+      and list(_dn_names) == ['tunnel.com', 'example.com', '(no registered domain)']
+      and _dn_names['example.com']['examples'] == ['bad_x.example.com', 'bad_y.example.com']
+      and _dn_names['(no registered domain)']['reasons'] == {'invalid FQDN': 1, 'no registered domain': 1},
+      "dropped=%s tunnel=%s kept queries=%s domains=%s" % (_dn['dropped_lines'], _dn['dropped_tunnel_lines'],
+                                                          _dn['total_queries'], list(_dn_names)))
 check("P2 Paxson compressors validated, metrics key known",
       _px_bad == [True, True] and main.config_paxson_compressors({}) == ('deflate', 'bzip2', 'ppmd')
       and main.unknown_config_keys({'metrics': {'paxson': {'compressors': ['ppmd']}}}) == [],
