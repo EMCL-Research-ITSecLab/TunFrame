@@ -1274,6 +1274,59 @@ def get_dnsexfiltrator_configs(cfg: dict):
     return configs
 
 
+class RunAborted(Exception):
+    """The user declined to continue at a setup prompt."""
+
+
+def missing_pcaps(cfg: dict) -> list:
+    """Return ``(label, path)`` for every pcap the run replays that does not exist on the host.
+
+    Checked: the benign pcap (``traffic.benign.enabled``) and the tunnel pcap
+    (``traffic.tunnel.replay``), both relative to ``traffic.pcap_path``.
+    """
+    pcap_dir = PROJECT_ROOT / (cfg_safe_get(cfg, ['traffic', 'pcap_path']) or './pcaps')
+    wanted = []
+    if cfg_safe_get(cfg, ["traffic", "benign", "enabled"], False):
+        wanted.append(("benign", cfg_safe_get(cfg, ["traffic", "benign", "pcap"], "")))
+    if cfg_safe_get(cfg, ["traffic", "tunnel", "replay"], False):
+        wanted.append(("tunnel", cfg_safe_get(cfg, ["traffic", "tunnel", "pcap"], "")))
+    return [(label, pcap_dir / pcap) for label, pcap in wanted if pcap and not (pcap_dir / pcap).is_file()]
+
+
+def ask_yes_no(question: str) -> bool:
+    """Ask on the console; ``False`` when there is no interactive console to ask on."""
+    if not sys.stdin or not sys.stdin.isatty():
+        logger.warning("[!] No interactive console to ask on - not continuing")
+        return False
+    try:
+        answer = input(f"{question} [y/N] ")
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def confirm_missing_pcaps(cfg: dict, report: RunReport) -> None:
+    """Warn about missing pcaps (console and dashboard) and ask whether to continue.
+
+    Raises:
+        RunAborted: the user did not confirm.
+    """
+    missing = missing_pcaps(cfg)
+    if not missing:
+        return
+    for label, path in missing:
+        text = f"{label.capitalize()} pcap not found: {path}"
+        logger.warning(f"[!] WARNING: {text}")
+        report.add_warning(text)
+    logger.warning("[!] Without it the replay fails and that traffic is missing from the run")
+    set_phase("setup", "missing pcap - waiting for confirmation in the console")
+    if not ask_yes_no("[?] Continue anyway?"):
+        raise RunAborted("missing pcap: " + ", ".join(str(path) for _, path in missing))
+    logger.warning("[!] Continuing without the missing pcap(s)")
+    report.add_warning("Run continued without the missing pcap(s)")
+    set_phase("setup")
+
+
 def run_setup(cfg: dict):
     """Setup phase: validate the config, load detectors, clean state, start docker containers.
 
@@ -1393,6 +1446,8 @@ def run_setup(cfg: dict):
     active_detectors = load_detectors(DETECTOR_PATH, active_detectors_list)
     logger.info(f"\n{len(active_detectors)} detectors loaded: {[type(d).__name__ for d in active_detectors]}\n")
     global_allowlist = load_global_allowlist(global_allowlist_path, base_dir=CONFIG_PATH.parent)
+    # Last check before containers are touched: it may wait for the user.
+    confirm_missing_pcaps(cfg, report)
 
     results_file = report.config_file("wartime")
     
@@ -2566,6 +2621,11 @@ def main():
         )
         run_status, run_reason = (("interrupted", "stopped from the dashboard")
                                   if RUN_CONTROL.stop_requested.is_set() else ("completed", ""))
+
+    except RunAborted as e:
+        logger.warning(f"[!] Run aborted: {e}")
+        run_status, run_reason = "failed", f"aborted: {e}"
+        record_unstarted_windows(cfg, f"not run: the run was aborted ({e})", dnsexfil_configs)
 
     except KeyboardInterrupt:
         logger.info("\n[!] Interrupted by user - shutting down...")

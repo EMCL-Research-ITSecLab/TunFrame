@@ -32,6 +32,7 @@ Replaced atomically, so the dashboard can read it while the run is going. Main f
 | `config_groups` | Group of every window: `Benign-only`, `Tunnel replay`, `Baseline`, the sweep name, or `Profiles`, with the sweep parameter and value |
 | `configs` | One entry per finished window: status, reason, file, start and end, `dataset_statistics`, `wartime_end`, and a per-detector summary (main metrics, `fp_domains_per_hour`, `allowlist_size`, `total_alarms`, up to ten falsely flagged domains) |
 | `current` | The running window: name, index, parameters, log offsets |
+| `warnings` | Warnings shown above the run in the dashboard (e.g. a missing pcap), each with `time` and `text` |
 | `timing` | `wartime_duration`, `peacetime_duration`, `benign_only_duration` in seconds |
 | `run_info`, `complete_config` | As in the window files |
 

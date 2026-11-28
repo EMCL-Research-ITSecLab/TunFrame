@@ -275,6 +275,14 @@ function renderTop() {
   if (run?.has_report) link.href = `/runs/${encodeURIComponent(state.runId)}/report.html`;
 }
 
+function renderWarnings() {
+  const el = $("warnings"), list = state.run?.warnings || [];
+  el.hidden = !list.length;
+  const waiting = state.run?.status === "running" && /waiting for confirmation/.test(state.run.phase_detail || "");
+  el.innerHTML = list.map(w => `<div><span class="warn-icon" aria-hidden="true">⚠</span> ${TF.esc(w.text)}</div>`).join("")
+    + (waiting ? '<div class="warn-ask">Continue anyway? Answer in the console running main.py.</div>' : "");
+}
+
 function renderKPIs() {
   const run = state.run, s = latestSample();
   $("k-status").innerHTML = statusHTML(run.status || "running");
@@ -749,13 +757,14 @@ function renderLog() {
 
 function renderAll() {
   if (!state.run) return;
-  renderTop(); renderKPIs(); renderTimes(); renderCurrent(); renderTunnelCards();
+  renderTop(); renderWarnings(); renderKPIs(); renderTimes(); renderCurrent(); renderTunnelCards();
   renderTraffic(); renderResources(); renderResults(); renderBreakdown();
   renderHeat(); renderDetectors(); renderConfigRanking(); renderTradeoff(); renderSweeps(); renderRecords();
 }
 
 function renderEmpty() {
   $("k-status").textContent = "No runs";
+  $("warnings").hidden = true;
   $("current").innerHTML = '<div class="muted">Start an experiment with <code>python3 main.py</code>.</div>';
   for (const id of ["chart-dns", "chart-cpu", "chart-mem", "chart-results", "chart-heat", "chart-tradeoff", "chart-sweep",
                     "chart-qtypes", "chart-atypes", "chart-qlen", "chart-entropy"]) TF.empty($(id), "No data yet");
