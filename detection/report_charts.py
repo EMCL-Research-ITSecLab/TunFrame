@@ -256,6 +256,36 @@ def _tradeoff(plt, t, configs, detectors, path, y_key="net_up_bytes", y_label="N
     return plotted
 
 
+# Order of sweep values from noisy (left) to stealthy (right), as in the dashboard: slower, more
+# jittered, shorter labels, lower-entropy encoding, more dilution, more domains and smaller files
+# are stealthier. Unknown parameters keep their configured order.
+_STEALTH_ENCODING = {"base64": 0, "base32": 1, "hex": 2, "base32map": 3}
+
+
+def _stealth_key(parameter: str, value, config: dict):
+    if parameter in ("throttle", "throttle_random", "dilution", "domain_count"):
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    if parameter == "label_max_size":
+        return -float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    if parameter == "encoding":
+        return _STEALTH_ENCODING.get(str(value).lower(), 99)
+    if parameter == "file":
+        stats = (config or {}).get("dataset_statistics") or {}
+        size = stats.get("exfil_file_bytes") or stats.get("source_file_bytes")
+        return -size if size else None
+    return None
+
+
+def _stealth_order(parameter: str, points: list) -> list:
+    """``points`` ([(value, config)]) from noisy to stealthy; ties and unknown keys keep their order."""
+    keyed = [(_stealth_key(parameter, v, c), i, (v, c)) for i, (v, c) in enumerate(points)]
+    known = sorted((k, i, p) for k, i, p in keyed if k is not None)
+    unknown = [(k, i, p) for k, i, p in keyed if k is None]
+    if not known:
+        return points
+    return [p for _, _, p in known] + [p for _, _, p in unknown]
+
+
 def _sweep_points(sweep, configs_by_name):
     name, parameter = sweep.get("name", "unnamed_sweep"), sweep.get("parameter", "")
     points = []
@@ -271,8 +301,9 @@ def _sweep_chart(plt, t, sweep, configs_by_name, detectors, path) -> bool:
     if len(points) < 2:
         return False
     parameter = sweep.get("parameter", "")
-    numeric = all(isinstance(v, (int, float)) and not isinstance(v, bool) for v, _ in points)
-    xs = [v for v, _ in points] if numeric else list(range(len(points)))
+    # Evenly spaced from noisy (left) to stealthy (right), labelled with the swept value.
+    points = _stealth_order(parameter, points)
+    xs = list(range(len(points)))
     fig, axes = _figure(plt, t, 8.5, 3.4, ncols=2)
     # Right panel: the net leak before the alarm; ULV % for runs without it.
     leak = "net_up_bytes" if any(_value(c, d, "net_up_bytes") is not None
@@ -283,16 +314,15 @@ def _sweep_chart(plt, t, sweep, configs_by_name, detectors, path) -> bool:
             ys = [math.nan if y is None else y for y in ys]
             ax.plot(xs, ys, color=t["series"][i], linewidth=2, marker="o", markersize=6,
                     markeredgecolor=t["surface"], markeredgewidth=1.5, label=det if key == "f1" else None)
-        if not numeric:
-            ax.set_xticks(xs)
-            ax.set_xticklabels([str(v) for v, _ in points], fontsize=9)
+        ax.set_xticks(xs)
+        ax.set_xticklabels([(s if len(s) <= 18 else "…" + s[-17:]) for s in (str(v) for v, _ in points)], fontsize=9)
         if ylim:
             ax.set_ylim(*ylim)
         else:
             from matplotlib.ticker import FuncFormatter
             ax.set_ylim(bottom=0)
             ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: fmt_bytes(max(v, 0))))
-        ax.set_xlabel(parameter, color=t["ink2"], fontsize=9)
+        ax.set_xlabel(f"{parameter}  (noisy → stealthy)", color=t["ink2"], fontsize=9)
         ax.set_title(METRIC[key][1], loc="left", color=t["ink"], fontsize=10)
     if len(detectors) > 1:
         _legend(fig, t, len(detectors))

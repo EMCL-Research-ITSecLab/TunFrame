@@ -639,6 +639,24 @@ function sweepsOf(run) {
   return [...sweeps.values()];
 }
 
+// Sweep values ordered from noisy (left) to stealthy (right): slower, more jittered, shorter
+// labels, lower-entropy encoding, more dilution, more domains and smaller files are stealthier.
+// Unknown parameters keep their configured order. sizeOf(item): file size for the "file" sweep.
+const STEALTH_ENCODING = {base64: 0, base32: 1, hex: 2, base32map: 3};
+function stealthOrder(parameter, items, sizeOf) {
+  const key = {
+    throttle: it => +it.value, throttle_random: it => +it.value, dilution: it => +it.value,
+    domain_count: it => +it.value, label_max_size: it => -it.value,
+    encoding: it => STEALTH_ENCODING[String(it.value).toLowerCase()] ?? 99,
+    file: it => { const s = sizeOf(it); return s == null ? null : -s; },
+  }[parameter];
+  if (!key) return items;
+  const indexed = items.map((it, i) => ({it, i, k: key(it)}));
+  const finite = v => typeof v === "number" && Number.isFinite(v);
+  return indexed.sort((a, b) => (finite(a.k) && finite(b.k) ? a.k - b.k : 0) || (finite(b.k) - finite(a.k)) || a.i - b.i)
+    .map(x => x.it);
+}
+
 function renderSweeps() {
   const run = state.run, m = state.sweepMetric, sweeps = sweepsOf(run);
   if (!sweeps.length) {
@@ -649,19 +667,22 @@ function renderSweeps() {
   const sweep = sweeps.find(sw => sw.name === state.sweep);
   $("sweep-buttons").innerHTML = sweeps.length > 1
     ? sweeps.map(sw => `<button data-sweep="${TF.esc(sw.name)}" aria-pressed="${sw.name === sweep.name}">${TF.esc(sw.name)}</button>`).join("") : "";
-  $("sweep-title").textContent = `Sweep ${sweep.name} · ${m.label} over ${sweep.parameter}`;
   const byName = new Map((run.configs || []).filter(c => (c.detectors || []).length).map(c => [c.name, c]));
-  const numeric = sweep.items.every(it => typeof it.value === "number");
-  const xOf = (it, i) => numeric ? it.value : i;
-  const labels = sweep.items.map(it => String(it.value));
+  // Evenly spaced values from noisy (left) to stealthy (right), labelled with the swept value.
+  const sizeOf = it => { const st = byName.get(it.config)?.dataset_statistics;
+                         return st?.exfil_file_bytes ?? st?.source_file_bytes ?? null; };
+  const items = stealthOrder(sweep.parameter, sweep.items, sizeOf);
+  const short = v => { const s = String(v); return s.length > 18 ? `…${s.slice(-17)}` : s; };
+  const labels = items.map(it => short(it.value));
+  $("sweep-title").textContent = `Sweep ${sweep.name} · ${m.label} over ${sweep.parameter} · noisy → stealthy`;
   TF.line($("chart-sweep"), {
-    label: `${m.label} over ${sweep.parameter}`, height: 240, dots: true, alwaysLegend: false,
+    label: `${m.label} over ${sweep.parameter}, from noisy to stealthy`, height: 240, dots: true, alwaysLegend: false,
     yMax: m.max, yFmt: axisFmt(m), emptyText: "No finished configuration of this sweep yet",
-    xFmt: x => numeric ? TF.fmtCompact(x) : (labels[Math.round(x)] ?? ""),
-    xTickValues: sweep.items.length <= 12 ? sweep.items.map(xOf) : null,
-    headFor: x => `${sweep.parameter} = ${numeric ? x : labels[Math.round(x)]}`,
+    xFmt: x => labels[Math.round(x)] ?? "",
+    xTickValues: items.map((_, i) => i),
+    headFor: x => `${sweep.parameter} = ${items[Math.round(x)]?.value ?? ""}`,
     series: detectors(run).map(d => ({name: d, color: detectorColor(d),
-      points: sweep.items.map((it, i) => ({x: xOf(it, i), y: byName.has(it.config) ? valueOf(byName.get(it.config), d, m.key) : null}))
+      points: items.map((it, i) => ({x: i, y: byName.has(it.config) ? valueOf(byName.get(it.config), d, m.key) : null}))
         .filter(p => p.y != null)})),
   });
 }
