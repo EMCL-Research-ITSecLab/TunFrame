@@ -51,6 +51,7 @@ Each file in `configs/` contains `metadata` and `detectors`.
 | `metadata.dataset_statistics` | See below |
 | `metadata.run_info` | Git commit and dirty flag, Python, library and Docker versions |
 | `metadata.complete_config` | The full `config.yaml` |
+| `metadata.paxson_bound` | Parameters of the Paxson bound: compressors and their settings, time resolution, grouping, library versions, and per tunnel domain the letter-case decision with its reason (see [Detectors and metrics](detectors.md#paxson-bound)) |
 | `detectors` | Per-detector results, see [Detectors and metrics](detectors.md#metrics) |
 
 `dataset_statistics`:
@@ -58,4 +59,5 @@ Each file in `configs/` contains `metadata` and `detectors`.
 - `total_loglines`, `total_queries`, `total_responses`, `unique_domains`,
 - `tunnel_loglines`, `tunnel_queries`, `tunnel_responses`, `tunnel_percentage` (tunnel share of queries), `tunnel_up_bytes`, `tunnel_down_bytes`,
 - `window_seconds`: the window's length (benign-only, tunnel replay and fallback windows),
+- Paxson bound (tunnel windows): `paxson_bound_bytes` (bound of all tunnel queries), `paxson_tunnel_queries`, `paxson_invalid_fqdn_queries` (tunnel queries with invalid names, counted although no detector saw them), `paxson_one_transfer` (DNSExfiltrator: the domains carry one transfer), `tunnel_active_seconds` (first to last tunnel query), `exfil_rate_bytes_per_s`, `paxson_by_domain` (`I`, `I_name`, `I_type`, `I_time`, `L`, clients, active seconds and rate per domain) and `paxson_groups` (one entry per client and domain: the bound and its parts, variant A or B, winning compressor per stream, `L`, `D`, case and reason); DNSExfiltrator windows also `net_rate_bytes_per_s` (`tunnel_net_up_bytes` over `tunnel_active_seconds`) and `paxson_net_ratio` (`paxson_bound_bytes` over `tunnel_net_up_bytes`, at least 1 if the bound is correct),
 - DNSExfiltrator windows: `tunnel_net_up_bytes` (decoded file bytes of all unique data chunks), `tunnel_init_queries`, `tunnel_data_queries`, `tunnel_dilution_queries`, `tunnel_retried_queries`, `init_encoding`, the archive size from the init (`exfil_file_bytes`) and from the server log (`exfil_file_bytes_server`), the size of the source file (`source_file_bytes`), and `net_volume_check`: `match` when the decoded data equals the announced size, `incomplete` when the transfer did not finish in the window, `mismatch` or `unknown` otherwise.

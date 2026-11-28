@@ -72,8 +72,37 @@ From these: `precision`, `recall` (= `tpr`), `f1`, `fpr` = FP / (FP + TN), `accu
 | `estimated_real_traffic_up_bytes` | Equal to `net_up_bytes` in DNSExfiltrator windows; otherwise `traffic_volume_up_bytes / expansion_factor` (`net_volume_method: "expansion_factor"`) |
 | `ulv_percent` | Uplink leaked share. DNSExfiltrator: `net_up_bytes` over the file size the client announced (`ulv_basis: "file"`), i.e. how much of the zipped, encrypted file left before the alarm. Otherwise the share of the window's raw tunnel uplink (`ulv_basis: "tunnel_payload"`) |
 | `dlv_percent` | Downlink leaked share of the window's raw tunnel answer bytes |
+| `paxson_up_bytes` | Paxson bound (see below) of the tunnel queries that passed before the alarm: at most this many bytes left, whatever the tunnel's encoding. Summed over the window's tunnel domains; `paxson_up_bytes_by_domain` has the parts |
+| `paxson_ulv_percent` | `paxson_up_bytes` over the Paxson bound of all tunnel queries of the window (`paxson_bound_bytes`) |
+| `exfil_rate_bytes_per_s` | Exfiltration rate of the window, the same for every detector: Paxson bound of all tunnel queries over the time from the first to the last tunnel query (`null` with fewer than two) |
 
-Allowlisted tunnel traffic counts as leaked in `ulv_percent` and `dlv_percent`. Both are `null` when the window had no tunnel traffic to relate to.
+Allowlisted tunnel traffic counts as leaked in `ulv_percent`, `dlv_percent` and `paxson_ulv_percent`. They are `null` when the window had no tunnel traffic to relate to.
+
+### Paxson bound
+
+[`detection/paxson_bound.py`](../detection/paxson_bound.py) implements the information measurement of Paxson et al., *Practical Comprehensive Bounds on Surreptitious Communication Over DNS* (USENIX Security 2013, §2, §5.3, §6.5), as an upper-bound metric. It is not a detector: no thresholds, no fast filter, no cached-query filter, no inspected-domain list. It is computed for the ground-truth tunnel domains of every window and is mainly meant for **tunnel replays**, where the payload is unknown and `estimated_real_traffic_up_bytes` relies on a guessed expansion factor. In DNSExfiltrator windows the exact `net_up_bytes` stays the reference and the bound is a cross-check (`paxson_net_ratio`, [validation script](development.md#offline-checks)).
+
+Queries are grouped per client and registered domain (eTLD+1) and sorted by capture time. Per group three streams are encoded reversibly and compressed with raw DEFLATE (zlib level 9), bzip2 (level 9) and PPMd8 (`pyppmd`, order 6, 16 MiB, with end mark); the smallest output of each stream counts:
+
+| Part | Stream |
+| --- | --- |
+| `I_name` | The smaller of A: all names joined with `..` (an empty label, so the join can be split again), and B: the distinct names joined the same way plus their 1-based indices as 24-bit integers |
+| `I_type` | Numeric query types (A = 1, AAAA = 28, TXT = 16) as 16-bit integers |
+| `I_time` | Intervals between consecutive queries in units of 10 ms (rounded half up) as 32-bit integers; 0 for a single query |
+
+`I = I_name + I_type + I_time` in bytes. Since every step is lossless, the bound never under-estimates the information the queries carry, whatever the encoding (names, codebook-style repetition, query types, timing). Integers are big-endian; a value that does not fit is an error, never truncated. Like the paper, the bound ignores the few bits needed to tell which compressor or variant won.
+
+**Letter case.** As in the paper, case is kept unless the configuration guarantees that it cannot carry information. Then names are lowercased:
+
+| Condition | Case | Why |
+| --- | --- | --- |
+| `global.subdomain_case: "0x20"` | lowercase | A resolver with 0x20 encoding randomises case, so the attacker cannot use it |
+| DNSExfiltrator window, encoding `base32`, `base32map` or `hex` | lowercase | The client lowercases every query |
+| Tunnel replay, benign traffic, `subdomain_case` `preserve`, `lowercase` or `uppercase` | keep | The encoding of a recorded tool is unknown; `lowercase` and `uppercase` only change the defender's log view |
+
+With case kept, the name is the whole query name as captured, because the case of the registered domain itself carries information; lowercased, it is the query name minus the registered domain. A DNSExfiltrator configuration whose case cannot be decided aborts the run at setup. The metric reads names as captured, before `global.subdomain_case` rewrites them for the detectors, and also counts tunnel queries whose names are no valid FQDN (they never reach a detector, but the attacker receives them).
+
+The window file stores the statistics per domain and per group in `dataset_statistics` and the parameters, library versions and the case decision with its reason in `metadata.paxson_bound` (see [Output](output.md#window-files)).
 
 ### Benign-only window
 

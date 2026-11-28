@@ -13,6 +13,7 @@ TunFrame/
 ├── detection/
 │   ├── evaluate.py                # Detector loading, peacetime and wartime loops, allowlists
 │   ├── exfil_payload.py           # Decodes DNSExfiltrator traffic: init, data, dilution, net volume
+│   ├── paxson_bound.py            # Paxson bound: upper bound on the bytes tunnel queries can carry
 │   ├── reporting.py               # Run directory: run.json, run.log, configs/
 │   ├── monitoring.py              # Live metrics (metrics.jsonl) and dashboard control requests
 │   ├── report_charts.py           # Charts and report.html of a run
@@ -30,10 +31,12 @@ TunFrame/
 │   ├── dns-collector/             # Collector config; logs/ holds dnslogs.json
 │   └── pcap-replayer/             # tcpreplay image
 ├── documentation/                 # This documentation
+├── tests/                         # Unit tests (Paxson bound)
 └── scripts/
     ├── dashboard.py               # Live dashboard (http://127.0.0.1:8050)
     ├── dashboard_static/          # Dashboard page, styles and charts
-    └── repro_harness.py           # Offline checks of the harness (no Docker)
+    ├── repro_harness.py           # Offline checks of the harness (no Docker)
+    └── validate_paxson_bound.py   # Paxson bound vs. known payload of DNSExfiltrator windows
 ```
 
 ## Offline checks
@@ -42,7 +45,21 @@ TunFrame/
 python3 scripts/repro_harness.py
 ```
 
-Runs about sixty checks against the controller, the detector base class, the metrics, the run directory, the report, the monitoring and the dashboard server without Docker. Each prints `PASS` or `FAIL` with the values it saw; the script exits non-zero if any check fails. Run it after every change to `main.py`, `detection/` or `scripts/`.
+Runs about seventy checks against the controller, the detector base class, the metrics, the run directory, the report, the monitoring and the dashboard server without Docker. Each prints `PASS` or `FAIL` with the values it saw; the script exits non-zero if any check fails. Run it after every change to `main.py`, `detection/` or `scripts/`.
+
+Unit tests of the Paxson bound (reversibility of every stream, separator, codepoints, letter case, sanity, overflow, per-detector values and rate):
+
+```bash
+python3 -m unittest discover -s tests -t . -v
+```
+
+After a run with DNSExfiltrator windows, check the bound against the known payload:
+
+```bash
+python3 scripts/validate_paxson_bound.py results/<run>
+```
+
+It prints the bound I, the file bytes that crossed the tunnel P (`tunnel_net_up_bytes`), I/P and both rates per window, and exits non-zero if I < P anywhere: the encrypted archive is incompressible, so a bound below it is a bug.
 
 ## DNSExfiltrator test suites
 
@@ -61,6 +78,8 @@ Both are self-contained Python re-implementations of the client and server logic
 `tldextract` is pinned in both `requirements.txt` and `docker/dnsexfiltrator-server/requirements.txt`: the Public Suffix List snapshot bundled with that version defines the registered domains (eTLD+1) used for ground truth, allowlists, alarms and the server's domain check. Change both pins together.
 
 The BIND and DNS-collector images in `docker/docker-compose.yml` are pinned by digest, so every run uses the same resolver and collector versions (the git commit in `run_info` identifies them). To update, pull the new image, take its digest from `docker image inspect --format '{{index .RepoDigests 0}}' <image>`, replace it in the compose file and rerun a short experiment.
+
+`pyppmd` and `dnspython` are pinned for the [Paxson bound](detectors.md#paxson-bound): the PPMd implementation determines the compressed sizes, and `dnspython` maps query type names to their numbers. Their versions are stored in every window file (`metadata.paxson_bound.versions`).
 
 Optional on the host: `editcap` (Wireshark) to cut the peacetime part off the benign pcap, see [Run lifecycle](run-lifecycle.md#2-peacetime-optional).
 

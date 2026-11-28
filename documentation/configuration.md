@@ -91,6 +91,12 @@ Parameters of a configuration and their defaults (see [DNSExfiltrator](dnsexfilt
 
 The configurations run in the order baseline, sweeps, profiles; the dashboard groups them the same way.
 
+## Metrics
+
+| Key | Type | Description | Default |
+| --- | --- | --- | --- |
+| `metrics.paxson.compressors` | list of strings | Compressors of the [Paxson bound](detectors.md#paxson-bound); the smallest output per stream counts, so more compressors give a tighter bound. Available: `deflate`, `bzip2`, `ppmd` (the paper's set). An unknown name or an empty list aborts the run | `[deflate, bzip2, ppmd]` |
+
 ## Output
 
 | Key | Type | Description | Default |
@@ -110,7 +116,8 @@ The run aborts before any container starts when
 - `timing.benign_only_duration` is negative, or a DNSExfiltrator configuration is named `benign_only` (with a benign-only window) or `tunnel_replay` (with a tunnel replay),
 - `traffic.tunnel.tunnel_server_ip` is not an address in `192.168.0.0/16`, or not `192.168.4.4` with DNSExfiltrator,
 - a detector listed in `detectors.active` is missing or fails to load,
-- the global allowlist file does not exist.
+- the global allowlist file does not exist,
+- `metrics.paxson.compressors` is empty or names an unknown compressor, or the letter case of a DNSExfiltrator configuration cannot be decided for the Paxson bound (unknown encoding).
 
 The keys `traffic.wildcard` (wildcard pcaps are no longer supported; merge such traffic into the benign pcap), `traffic.tunnel.docker`, `traffic.tunnel.toolname` and `allowlist.local_allowlist_dir` are ignored with a warning. Any other key that TunFrame does not read (usually a typo such as `timing.wartime_duraton`) is ignored with a warning too, so check the start of the console log.
 

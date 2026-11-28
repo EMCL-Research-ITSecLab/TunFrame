@@ -56,5 +56,11 @@ dnsexfiltrator:
       throttle_random: 10
       label_max_size: 30
 
+# Paxson bound (upper bound on the bytes the tunnel queries can carry): compressors to try,
+# the smallest output counts. Default and the paper's set: deflate, bzip2, ppmd.
+metrics:
+  paxson:
+    compressors: ["deflate", "bzip2", "ppmd"]
+
 output:
   logdir: "./results/"

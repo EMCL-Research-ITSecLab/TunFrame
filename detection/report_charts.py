@@ -57,6 +57,7 @@ METRICS = [
     ("fpr", "FPR", None, lambda v: f"{v:.3g}", True),
     ("ulv_percent", "ULV %", 100.0, lambda v: f"{v:.0f}%", True),
     ("dlv_percent", "DLV %", 100.0, lambda v: f"{v:.0f}%", True),
+    ("paxson_ulv_percent", "Paxson ULV %", 100.0, lambda v: f"{v:.0f}%", True),
 ]
 METRIC = {m[0]: m for m in METRICS}
 
@@ -323,6 +324,8 @@ def render_charts(run_dir: Path, state: dict) -> list:
             ("net_up_bytes", "Net leakage: file bytes until first alarm",
              {"y_formatter": FuncFormatter(lambda v, _: fmt_bytes(v))}),
             ("traffic_volume_up_bytes", "Raw uplink leakage (query names) until first alarm",
+             {"y_formatter": FuncFormatter(lambda v, _: fmt_bytes(v))}),
+            ("paxson_up_bytes", "Paxson bound: at most this many bytes leaked until first alarm",
              {"y_formatter": FuncFormatter(lambda v, _: fmt_bytes(v))})]
     for key, title, kw in bars:
         if any(_value(c, d, key) is not None for c in configs for d in detectors):
@@ -432,6 +435,22 @@ def _net_volume(stats: dict) -> str:
     size = stats.get("exfil_file_bytes") or stats.get("exfil_file_bytes_server")
     note = NET_CHECK.get(stats.get("net_volume_check"), "")
     return f"{fmt_bytes(stats['tunnel_net_up_bytes'])} / {fmt_bytes(size) if size else '?'}" + (f" {note}" if note else "")
+
+
+def _paxson_volume(stats: dict) -> str:
+    """Paxson bound of a window's tunnel queries, its exfiltration rate and (DNSExfiltrator) the ratio to the net data."""
+    if stats.get("paxson_bound_bytes") is None:
+        return ""
+    text = fmt_bytes(stats["paxson_bound_bytes"])
+    if stats.get("exfil_rate_bytes_per_s") is not None:
+        text += f" · {fmt_bytes(stats['exfil_rate_bytes_per_s'])}/s"
+    if stats.get("paxson_net_ratio") is not None:
+        text += f" · {stats['paxson_net_ratio']:.2f}× net"
+    return text
+
+
+def _bytes(value) -> str:
+    return fmt_bytes(value) if value is not None else "–"
 
 
 def _status(status: str) -> str:
@@ -557,8 +576,8 @@ def render_html(run_dir: Path, state: dict, charts: list) -> Path:
     # least exfiltrated volume first, then the best F1 (as the dashboard ranking).
     if completed and detectors:
         parts.append("<h2>Detector comparison</h2><div class='card'><table><tr><th>#</th><th class='l'>Detector</th>"
-                     "<th>ULV %</th><th>Net leak</th><th>Mean F1</th><th>Precision</th><th>Recall</th><th>FPR</th>"
-                     "<th>DLV %</th><th>Detected</th><th>Runtime</th></tr>")
+                     "<th>ULV %</th><th>Net leak</th><th>Paxson ULV %</th><th>Paxson leak</th><th>Mean F1</th>"
+                     "<th>Precision</th><th>Recall</th><th>FPR</th><th>DLV %</th><th>Detected</th><th>Runtime</th></tr>")
         mean_of = lambda d, key: _mean([_value(c, d, key) for c in completed])
         last = float("inf")
         ranked = sorted(detectors, key=lambda d: (mean_of(d, "ulv_percent") if mean_of(d, "ulv_percent") is not None else last,
@@ -569,7 +588,9 @@ def render_html(run_dir: Path, state: dict, charts: list) -> Path:
             detected = sum(1 for c in completed if (_value(c, d, "tp") or 0) > 0)
             meter = f"<span class='meter'><i style='width:{100 * (f1 or 0):.0f}%'></i></span>"
             parts.append(f"<tr><td>{rank}</td><td class='l'>{swatch(d)}{e(d)}</td><td>{_pct(_mean(col('ulv_percent')))}</td>"
-                         f"<td>{fmt_bytes(net) if net is not None else '–'}</td><td>{_fmt(f1)}{meter}</td>"
+                         f"<td>{fmt_bytes(net) if net is not None else '–'}</td>"
+                         f"<td>{_pct(_mean(col('paxson_ulv_percent')))}</td><td>{_bytes(_mean(col('paxson_up_bytes')))}</td>"
+                         f"<td>{_fmt(f1)}{meter}</td>"
                          f"<td>{_fmt(_mean(col('precision')))}</td><td>{_fmt(_mean(col('recall')))}</td>"
                          f"<td>{_fmt(_mean(col('fpr')), 5)}</td><td>{_pct(_mean(col('dlv_percent')))}</td>"
                          f"<td>{detected} / {len(completed)}</td><td>{sum(v or 0 for v in col('runtime')):.1f} s</td></tr>")
@@ -585,7 +606,8 @@ def render_html(run_dir: Path, state: dict, charts: list) -> Path:
     configs = state.get("configs", [])
     parts.append("<h2>Configurations</h2><div class='card'><table><tr><th>Configuration</th><th class='l'>Group</th>"
                  "<th class='l'>Status</th><th class='l'>Reason</th><th class='l'>Ended by</th><th>Log lines</th>"
-                 "<th>Tunnel queries</th><th>Tunnel up</th><th class='l'>Net / file</th><th class='l'>File</th></tr>")
+                 "<th>Tunnel queries</th><th>Tunnel up</th><th class='l'>Net / file</th>"
+                 "<th class='l'>Paxson bound · exfil rate</th><th class='l'>File</th></tr>")
     for c in configs:
         stats = c.get("dataset_statistics") or {}
         group = groups.get(c["name"], {}).get("group", "")
@@ -593,7 +615,7 @@ def render_html(run_dir: Path, state: dict, charts: list) -> Path:
                      f"<td class='l'>{e(c.get('reason') or '')}</td><td class='l'>{e(_ended_by(c))}</td>"
                      f"<td>{stats.get('total_loglines', '')}</td><td>{stats.get('tunnel_queries', '')}</td>"
                      f"<td>{fmt_bytes(stats['tunnel_up_bytes']) if stats.get('tunnel_up_bytes') is not None else ''}</td>"
-                     f"<td class='l'>{e(_net_volume(stats))}</td>"
+                     f"<td class='l'>{e(_net_volume(stats))}</td><td class='l'>{e(_paxson_volume(stats))}</td>"
                      f"<td class='l'><a href='{e(c['file'])}'>{e(c['file'])}</a></td></tr>")
     parts.append("</table></div>")
 
@@ -609,12 +631,13 @@ def render_html(run_dir: Path, state: dict, charts: list) -> Path:
         for d in detectors:
             parts.append(f"<div class='card'><h3>{swatch(d)}{e(d)}</h3><table><tr><th>Configuration</th>"
                          "<th>Precision</th><th>Recall</th><th>F1</th><th>FPR</th><th>ULV %</th><th>DLV %</th>"
-                         "<th>TP</th><th>FP</th><th>FN</th><th>Net leak</th><th>Leak up (raw)</th><th>Runtime</th></tr>")
+                         "<th>TP</th><th>FP</th><th>FN</th><th>Net leak</th><th>Leak up (raw)</th>"
+                         "<th>Paxson ULV %</th><th>Paxson leak</th><th>Runtime</th></tr>")
             last_group = None
             for c in completed:
                 group = groups.get(c["name"], {}).get("group")
                 if group and group != last_group and len({g.get("group") for g in groups.values()}) > 1:
-                    parts.append(f"<tr class='group'><td colspan='13'>{e(group)}</td></tr>")
+                    parts.append(f"<tr class='group'><td colspan='15'>{e(group)}</td></tr>")
                 last_group = group
                 v = lambda key: _value(c, d, key)
                 parts.append(f"<tr><td>{e(c['name'])}</td><td>{_fmt(v('precision'))}</td><td>{_fmt(v('recall'))}</td>"
@@ -622,11 +645,13 @@ def render_html(run_dir: Path, state: dict, charts: list) -> Path:
                              f"<td>{_pct(v('dlv_percent'))}</td><td>{v('tp') if v('tp') is not None else '–'}</td>"
                              f"<td>{v('fp') if v('fp') is not None else '–'}</td><td>{v('fn') if v('fn') is not None else '–'}</td>"
                              f"<td>{fmt_bytes(v('net_up_bytes')) if v('net_up_bytes') is not None else '–'}</td>"
-                             f"<td>{fmt_bytes(v('traffic_volume_up_bytes'))}</td><td>{(v('runtime') or 0):.1f} s</td></tr>")
+                             f"<td>{fmt_bytes(v('traffic_volume_up_bytes'))}</td><td>{_pct(v('paxson_ulv_percent'))}</td>"
+                             f"<td>{_bytes(v('paxson_up_bytes'))}</td><td>{(v('runtime') or 0):.1f} s</td></tr>")
             mean = lambda key: _mean([_value(c, d, key) for c in completed])
             parts.append(f"<tr class='mean'><td>Mean</td><td>{_fmt(mean('precision'))}</td><td>{_fmt(mean('recall'))}</td>"
                          f"<td>{_fmt(mean('f1'))}</td><td>{_fmt(mean('fpr'), 5)}</td><td>{_pct(mean('ulv_percent'))}</td>"
-                         f"<td>{_pct(mean('dlv_percent'))}</td><td></td><td></td><td></td><td></td><td></td><td></td></tr></table></div>")
+                         f"<td>{_pct(mean('dlv_percent'))}</td><td></td><td></td><td></td><td></td><td></td>"
+                         f"<td>{_pct(mean('paxson_ulv_percent'))}</td><td>{_bytes(mean('paxson_up_bytes'))}</td><td></td></tr></table></div>")
     if len(detectors) > len(SERIES):
         parts.append(f"<p class='sub'>Charts show the first {len(SERIES)} detectors; all are in the tables.</p>")
     parts.append("</main></body></html>")
