@@ -43,8 +43,11 @@
   </section>
 
   <section class="card span-8" aria-labelledby="h-dns">
-    <h2 id="h-dns">DNS traffic <span class="muted small">queries per second</span></h2>
+    <h2 id="h-dns">DNS traffic <span class="muted small">queries per second · each panel on its own scale</span></h2>
+    <div class="panel-label">All queries</div>
     <div class="chart" id="chart-dns"></div>
+    <div class="panel-label">Tunnel queries <span class="muted small" id="dns-tunnel-share"></span></div>
+    <div class="chart" id="chart-dns-tunnel"></div>
   </section>
 
   <section class="card span-6" aria-labelledby="h-cpu">
@@ -115,7 +118,11 @@
   </section>
 
   <section class="card span-6" id="tradeoff-card" aria-labelledby="h-tradeoff">
-    <h2 id="h-tradeoff">Detection trade-off <span class="muted small">recall over FPR · one point per configuration</span></h2>
+    <h2 id="h-tradeoff">Leakage over false alarms <span class="muted small" id="tradeoff-sub">lower left is better</span><span class="spacer"></span>
+      <span role="group" aria-label="Leakage measure" id="tradeoff-y" class="seg">
+        <button data-y="ulv_percent" aria-pressed="true">ULV %</button><button data-y="paxson_ulv_percent" aria-pressed="false">Paxson ULV %</button></span>
+      <span role="group" aria-label="Points" id="tradeoff-mode" class="seg">
+        <button data-mode="means" aria-pressed="true">Detector means</button><button data-mode="configs" aria-pressed="false">Per configuration</button></span></h2>
     <div class="chart" id="chart-tradeoff"></div>
   </section>
   <section class="card span-6" id="sweeps-card" aria-labelledby="h-sweeps">

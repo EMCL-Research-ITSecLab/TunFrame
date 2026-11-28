@@ -43,6 +43,12 @@ const CONFIG_COLUMNS = [
   {key: "min_ulv", label: "Min ULV %", fmt: pct, evasive: "desc", title: "share that left even before the best detector's alarm"},
   {key: "mean_net", label: "Mean net leak", fmt: v => TF.fmtBytes(v), evasive: "desc",
    title: "file bytes before the alarm, mean over the detectors (DNSExfiltrator mode)"},
+  {key: "mean_paxson_ulv", label: "Mean Paxson ULV %", fmt: pct, evasive: "desc",
+   title: "Paxson bound of the queries before the alarm over that of all tunnel queries, mean over the detectors"},
+  {key: "paxson", label: "Paxson bound", fmt: v => TF.fmtBytes(v), evasive: "desc",
+   title: "upper bound on the bytes all tunnel queries of the window can carry"},
+  {key: "rate", label: "Exfil rate", fmt: v => `${TF.fmtBytes(v)}/s`, evasive: "desc",
+   title: "Paxson bound over the time from the first to the last tunnel query"},
   {key: "file", label: "File", fmt: v => TF.fmtBytes(v), evasive: "desc", title: "file size the tool announced"},
   {key: "detected", label: "Detected by", evasive: "asc", title: "detectors that flagged a tunneling domain"},
   {key: "mean_f1", label: "Mean F1", fmt: v => v.toFixed(3), evasive: "asc"},
@@ -101,6 +107,7 @@ const state = {
   detMode: null, benignSort: {key: "fpr", dir: "asc"},
   configSort: {key: "mean_ulv", dir: "desc"},   // configuration ranking: most exfiltrated first
   paxsonSort: {key: "I", dir: "desc"},           // Paxson ranking: largest bound first
+  tradeoff: {y: "ulv_percent", mode: "means"},  // leakage over false alarms
   showTable: false, lastControlId: null, timer: null,
   followLatest: true,   // switch to a newly started run unless an older run was picked
 };
@@ -398,17 +405,22 @@ function renderTraffic() {
   const markers = [];
   let prev = null;
   for (const s of samples) { if (s.config && s.config !== prev) markers.push({x: sampleTime(s)}); prev = s.config; }
+  // Tunnel queries are a tiny share of all queries: two panels on the same time axis, each on its
+  // own y scale (never two y axes on one chart), so changes in the tunnel rate stay visible.
+  const headFor = x => {
+    const s = samples.find(v => sampleTime(v) === x);
+    return `${TF.fmtClock(new Date(x))} · ${s?.config || s?.phase || ""}`;
+  };
   TF.line($("chart-dns"), {
-    label: "DNS queries per second", height: 220, emptyText: "Waiting for metrics…", markers,
-    series: [
-      {name: "All queries", color: TF.series(0), points: samples.map(s => ({x: sampleTime(s), y: s.dns.qps}))},
-      {name: "Tunnel queries", color: TF.series(1), points: samples.map(s => ({x: sampleTime(s), y: s.dns.tunnel_qps}))},
-    ],
-    headFor: x => {
-      const s = samples.find(v => sampleTime(v) === x);
-      return `${TF.fmtClock(new Date(x))} · ${s?.config || s?.phase || ""}`;
-    },
+    label: "All DNS queries per second", height: 140, emptyText: "Waiting for metrics…", markers, headFor,
+    series: [{name: "All queries", color: TF.series(0), points: samples.map(s => ({x: sampleTime(s), y: s.dns.qps}))}],
   });
+  TF.line($("chart-dns-tunnel"), {
+    label: "Tunnel queries per second", height: 120, emptyText: "Waiting for metrics…", markers, headFor,
+    series: [{name: "Tunnel queries", color: TF.series(1), points: samples.map(s => ({x: sampleTime(s), y: s.dns.tunnel_qps}))}],
+  });
+  const total = samples.reduce((a, s) => a + (s.dns.qps || 0), 0), tunnel = samples.reduce((a, s) => a + (s.dns.tunnel_qps || 0), 0);
+  $("dns-tunnel-share").textContent = total ? `${(100 * tunnel / total).toPrecision(2)} % of all queries` : "";
 }
 
 function renderResources() {
@@ -561,14 +573,25 @@ function renderWartimeRanking() {
     }).join("");
 }
 
+// Leakage over false alarms: how much of the tunnel left before the alarm (y) against how many
+// benign domains the detector flags (x). Per configuration, recall is almost always 0 or 1 and the
+// FPR almost 0, so those points pile up on the edges; the detector means (default) spread out.
+// The x axis fits the data instead of [0, 1].
 function renderTradeoff() {
-  const run = state.run, {configs} = finishedConfigs(run);
+  const run = state.run, {configs} = finishedConfigs(run), {y, mode} = state.tradeoff;
+  const yName = y === "paxson_ulv_percent" ? "Paxson ULV %" : "ULV %";
+  const fmtX = v => v === 0 ? "0" : v.toPrecision(2);
+  const points = d => mode === "means"
+    ? [{x: meanOf(configs, d, "fpr"), y: meanOf(configs, d, y), label: `${d} · mean over ${configs.length} configurations`}]
+    : configs.map(c => ({x: valueOf(c, d, "fpr"), y: valueOf(c, d, y), label: c.name}));
+  $("tradeoff-sub").textContent = mode === "means" ? "one point per detector · lower left is better"
+                                                   : "one point per detector and configuration · lower left is better";
   TF.scatter($("chart-tradeoff"), {
-    label: "Recall over false positive rate", yMax: 1, height: 260, xName: "FPR", yName: "Recall",
-    xFmt: v => v === 0 ? "0" : v.toPrecision(2), yFmt: v => v.toFixed(1),
-    xLabel: "False positive rate (lower is better)", yLabel: "Recall",
+    label: `${yName} over false positive rate`, yMax: 100, height: 260, xName: "FPR", yName, inset: 10,
+    xFmt: fmtX, yFmt: v => `${v.toFixed(0)} %`,
+    xLabel: "False positive rate (lower is better)", yLabel: `${yName} leaked before the alarm`,
     series: detectors(run).map(d => ({name: d, color: detectorColor(d),
-      points: configs.map(c => ({x: valueOf(c, d, "fpr"), y: valueOf(c, d, "recall"), label: c.name})).filter(p => p.x != null && p.y != null)})),
+      points: points(d).filter(p => p.x != null && p.y != null)})),
   });
 }
 
@@ -612,17 +635,31 @@ function renderSweeps() {
 
 // Share of each category within the benign and within the tunnel side; the legend
 // carries each side's count (queries or answer records), so 100 % reads as "all of them".
-function shareBars(el, block, {numeric = false, binLabel = k => k, top = 8, unit = "queries"} = {}) {
-  const b = block?.b || {}, t = block?.t || {};
+// Share of each category (or histogram bin) within the benign and within the tunnel side.
+// The tooltip gives the bin's own count and share; the legend gives each side's total.
+// numeric: an ordered histogram with bins of width `step`; empty bins in between are filled so
+// the axis is continuous, and only every n-th bin is labelled (tickLabel) so labels never overlap.
+function shareBars(el, block, {numeric = false, step = 1, binLabel = k => k, tickLabel = null, top = 8, unit = "queries"} = {}) {
+  const num = o => Object.fromEntries(Object.entries(o || {}).map(([k, v]) => [numeric ? String(+k) : k, v]));
+  const b = num(block?.b), t = num(block?.t);
   const sum = o => Object.values(o).reduce((a, v) => a + v, 0), tb = sum(b), tt = sum(t);
   let keys = [...new Set([...Object.keys(b), ...Object.keys(t)])];
-  keys = numeric ? keys.sort((x, y) => +x - +y)
-    : keys.sort((x, y) => ((b[y] || 0) / (tb || 1) + (t[y] || 0) / (tt || 1)) - ((b[x] || 0) / (tb || 1) + (t[x] || 0) / (tt || 1))).slice(0, top);
+  if (numeric && keys.length) {
+    const vals = keys.map(Number), lo = Math.min(...vals), hi = Math.max(...vals);
+    keys = [];
+    for (let i = 0; lo + i * step <= hi + 1e-9; i++) keys.push(String(+(lo + i * step).toFixed(2)));
+  } else {
+    keys = keys.sort((x, y) => ((b[y] || 0) / (tb || 1) + (t[y] || 0) / (tt || 1)) - ((b[x] || 0) / (tb || 1) + (t[x] || 0) / (tt || 1))).slice(0, top);
+  }
   const SIDES = [`Benign · ${TF.fmtCompact(tb)} ${unit}`, `Tunnel · ${TF.fmtCompact(tt)} ${unit}`];
+  const tip = (count, total) => total ? `${count.toLocaleString()} ${unit} · ${(100 * count / total).toFixed(1)} %` : "–";
   TF.bars(el, {
     label: `Share of ${unit} within benign and tunnel traffic`, seriesNames: SIDES, colorOf: n => TF.series(SIDES.indexOf(n)),
     yFmt: pct0, plotHeight: 140, emptyText: "Waiting for DNS details…",
-    groups: keys.map(k => ({name: binLabel(k), values: {[SIDES[0]]: tb ? 100 * (b[k] || 0) / tb : null, [SIDES[1]]: tt ? 100 * (t[k] || 0) / tt : null}})),
+    thin: numeric, tickLabel: tickLabel ? g => tickLabel(g.key) : null, tipName: n => n.split(" · ")[0],
+    groups: keys.map(k => ({name: binLabel(k), key: k,
+      values: {[SIDES[0]]: tb ? 100 * (b[k] || 0) / tb : null, [SIDES[1]]: tt ? 100 * (t[k] || 0) / tt : null},
+      tips: {[SIDES[0]]: tip(b[k] || 0, tb), [SIDES[1]]: tip(t[k] || 0, tt)}})),
   });
 }
 
@@ -630,8 +667,12 @@ function renderRecords() {
   const detail = [...state.metrics.samples].reverse().find(s => s.dns_detail)?.dns_detail;
   shareBars($("chart-qtypes"), detail?.qtypes);
   shareBars($("chart-atypes"), detail?.answer_types, {unit: "answer records"});
-  shareBars($("chart-qlen"), detail?.qname_len, {numeric: true, binLabel: k => `${k}–${+k + 9}`});
-  shareBars($("chart-entropy"), detail?.entropy, {numeric: true, binLabel: k => `${(+k).toFixed(1)}–${(+k + 0.5).toFixed(1)}`});
+  // Bins as in detection/monitoring.py: name length per 10 characters (250 and longer in the last
+  // bin), subdomain entropy per 0.5 bits per character.
+  shareBars($("chart-qlen"), detail?.qname_len, {numeric: true, step: 10,
+    binLabel: k => +k >= 250 ? "250+ characters" : `${k}–${+k + 9} characters`, tickLabel: k => +k >= 250 ? "250+" : k});
+  shareBars($("chart-entropy"), detail?.entropy, {numeric: true, step: 0.5,
+    binLabel: k => `${(+k).toFixed(1)}–${(+k + 0.5).toFixed(1)} bits/char`, tickLabel: k => (+k).toFixed(1)});
   if (!detail) { $("dns-avg").innerHTML = '<tr><td class="muted">Waiting for DNS details…</td></tr>'; return; }
   const total = side => Object.values(detail.qtypes?.[side] || {}).reduce((a, v) => a + v, 0);
   const udp = side => { const p = detail.protocols?.[side] || {}, n = Object.values(p).reduce((a, v) => a + v, 0); return n ? 100 * (p.UDP || 0) / n : null; };
@@ -746,6 +787,8 @@ function renderConfigRanking() {
     const ran = c.detectors.length;
     return {name: c.name, entry: c, group: groupOf.get(c.name),
             mean_ulv: mean(ulv), min_ulv: ulv.length ? Math.min(...ulv) : null, mean_net: mean(vals("net_up_bytes")),
+            mean_paxson_ulv: mean(vals("paxson_ulv_percent")), paxson: stats.paxson_bound_bytes ?? null,
+            rate: stats.exfil_rate_bytes_per_s ?? null,
             file: stats.exfil_file_bytes ?? stats.exfil_file_bytes_server ?? null,
             detected: c.detectors.filter(d => (d.tp ?? 0) > 0).length, ran, mean_f1: mean(vals("f1")),
             tunnel_queries: stats.tunnel_queries ?? null,
@@ -799,13 +842,14 @@ function renderPaxsonRanking() {
   };
   rows.sort((a, b) => cmp(a, b, sortCol.key, dir) || cmp(a, b, "I", "desc") || a.domain.localeCompare(b.domain));
   const max = Math.max(...rows.map(r => r.I || 0)) || 1;
+  const LIMIT = 20, shown = state.paxsonAll ? rows : rows.slice(0, LIMIT);
   const head = PAXSON_COLUMNS.map(c => {
     const active = c.key === sortCol.key, arrow = active ? (dir === "asc" ? " ▲" : " ▼") : "";
     return `<th aria-sort="${active ? (dir === "asc" ? "ascending" : "descending") : "none"}">
       <button class="sort" data-psort="${c.key}" title="${TF.esc(c.title || `Sort by ${c.label}`)}">${c.label}${arrow}</button></th>`;
   }).join("");
   $("paxson-rank").innerHTML = `<tr><th>#</th><th class="l">Domain</th><th class="l">Window</th>${head}<th class="l">Case</th></tr>`
-    + rows.map((r, i) => {
+    + shown.map((r, i) => {
       const cells = PAXSON_COLUMNS.map(c => {
         const v = r[c.key];
         const meter = c.meter ? `<span class="mini-meter" aria-hidden="true"><i style="width:${Math.min(100, 100 * (v || 0) / max)}%"></i></span>` : "";
@@ -815,7 +859,9 @@ function renderPaxsonRanking() {
       const clients = r.clients > 1 ? ` <span class="muted small">${r.clients} clients</span>` : "";
       return `<tr><td>${i + 1}</td><td class="l">${TF.esc(r.domain)}${clients}</td><td class="l">${TF.esc(r.window)}${group}</td>`
         + `${cells}<td class="l">${TF.esc(r.case || "")}</td></tr>`;
-    }).join("");
+    }).join("")
+    + (rows.length > LIMIT ? `<tr><td colspan="${PAXSON_COLUMNS.length + 4}" class="l"><button class="link" data-pall="1">${
+        state.paxsonAll ? `Show the top ${LIMIT} only` : `Show all ${rows.length} rows`}</button></td></tr>` : "");
 }
 
 function renderLog() {
@@ -911,7 +957,16 @@ $("config-rank").addEventListener("click", ev => {
   state.configSort = {key: col.key, dir: same ? (state.configSort.dir === "asc" ? "desc" : "asc") : col.evasive};
   if (state.run) renderConfigRanking();
 });
+for (const [id, key] of [["tradeoff-y", "y"], ["tradeoff-mode", "mode"]]) {
+  $(id).addEventListener("click", ev => {
+    const b = ev.target.closest("button"); if (!b) return;
+    state.tradeoff[key] = b.dataset[key];
+    $(id).querySelectorAll("button").forEach(x => x.setAttribute("aria-pressed", x === b));
+    if (state.run) renderTradeoff();
+  });
+}
 $("paxson-rank").addEventListener("click", ev => {
+  if (ev.target.closest("button[data-pall]")) { state.paxsonAll = !state.paxsonAll; if (state.run) renderPaxsonRanking(); return; }
   const b = ev.target.closest("button[data-psort]"); if (!b) return;
   const same = state.paxsonSort.key === b.dataset.psort;
   state.paxsonSort = {key: b.dataset.psort, dir: same ? (state.paxsonSort.dir === "asc" ? "desc" : "asc") : "desc"};

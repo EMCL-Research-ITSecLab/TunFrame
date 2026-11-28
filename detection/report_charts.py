@@ -213,21 +213,32 @@ def _heatmap(plt, t, configs, detectors, key, path) -> None:
     plt.close(fig)
 
 
-def _tradeoff(plt, t, configs, detectors, path) -> bool:
+def _tradeoff(plt, t, configs, detectors, path, y_key="ulv_percent", y_label="ULV %") -> bool:
+    """Leakage over false alarms: one point per detector, means over the configurations.
+
+    Per configuration, recall is almost always 0 or 1 and the FPR almost 0, so
+    such points pile up on the plot edges; the means spread out. Lower left is
+    better. The x axis fits the data.
+    """
     fig, ax = _figure(plt, t, 6.5, 4.0)
-    plotted = False
+    plotted, xs = False, []
     for i, det in enumerate(detectors):
-        pts = [(_value(c, det, "fpr"), _value(c, det, "recall")) for c in configs]
-        pts = [(x, y) for x, y in pts if x is not None and y is not None]
-        if pts:
-            plotted = True
-            ax.scatter([p[0] for p in pts], [p[1] for p in pts], s=48, color=t["series"][i],
-                       edgecolors=t["surface"], linewidths=1.5, label=det, zorder=3)
+        x = _mean([_value(c, det, "fpr") for c in configs])
+        y = _mean([_value(c, det, y_key) for c in configs])
+        if x is None or y is None:
+            continue
+        plotted = True
+        xs.append(x)
+        ax.scatter([x], [y], s=64, color=t["series"][i], edgecolors=t["surface"], linewidths=2, label=det, zorder=3)
+        if len(detectors) <= 4:  # direct labels only for a few detectors; the legend names them otherwise
+            ax.annotate(det, (x, y), xytext=(7, 4), textcoords="offset points", color=t["ink2"], fontsize=8)
     ax.xaxis.grid(True, color=t["grid"], linewidth=1)
-    ax.set_xlim(left=0)
-    ax.set_ylim(0, 1.05)
-    ax.set_xlabel("False positive rate (lower is better)", color=t["ink2"], fontsize=9)
-    ax.set_ylabel("Recall (higher is better)", color=t["ink2"], fontsize=9)
+    # Keep points at 0 off the axis lines.
+    x_max = max(xs, default=0) or 1e-3
+    ax.set_xlim(-0.04 * x_max, 1.1 * x_max)
+    ax.set_ylim(-4, 105)
+    ax.set_xlabel("Mean false positive rate (lower is better)", color=t["ink2"], fontsize=9)
+    ax.set_ylabel(f"Mean {y_label} leaked before the alarm", color=t["ink2"], fontsize=9)
     if len(detectors) > 1:
         _legend(fig, t, len(detectors))
     fig.savefig(path, facecolor=t["surface"])
@@ -335,8 +346,12 @@ def render_charts(run_dir: Path, state: dict) -> list:
         if any(_value(c, d, key) is not None for c in configs for d in detectors):
             chart("heatmaps", f"{label}{' (lower is better)' if lower else ''}", f"heatmap_{key}",
                   lambda t, path, key=key: _heatmap(plt, t, configs, detectors, key, path))
-    chart("tradeoff", "Recall over false positive rate (one point per configuration)", "tradeoff",
+    chart("tradeoff", "Leakage over false alarms: ULV % over FPR (detector means, lower left is better)", "tradeoff",
           lambda t, path: _tradeoff(plt, t, configs, detectors, path))
+    if any(_value(c, d, "paxson_ulv_percent") is not None for c in configs for d in detectors):
+        chart("tradeoff", "Leakage over false alarms: Paxson ULV % over FPR (detector means, lower left is better)",
+              "tradeoff_paxson",
+              lambda t, path: _tradeoff(plt, t, configs, detectors, path, "paxson_ulv_percent", "Paxson ULV %"))
 
     by_name = {c["name"]: c for c in configs}
     sweeps = ((state.get("complete_config") or {}).get("dnsexfiltrator") or {}).get("sweeps") or []
@@ -522,17 +537,22 @@ def _config_ranking(completed: list, detectors: list, groups: dict) -> str:
             "detected": sum(1 for row in c.get("detectors", []) if (row.get("tp") or 0) > 0),
             "ran": len(c.get("detectors", [])), "mean_f1": _mean(vals("f1")),
             "tunnel_queries": stats.get("tunnel_queries"),
+            "mean_paxson_ulv": _mean(vals("paxson_ulv_percent")), "paxson": stats.get("paxson_bound_bytes"),
+            "rate": stats.get("exfil_rate_bytes_per_s"),
         })
     # Most exfiltrated first; configurations without a ULV value last.
     rows.sort(key=lambda r: (r["mean_ulv"] is None, -(r["mean_ulv"] or 0), -(r["mean_net"] or 0), r["name"]))
     parts = ["<h2>Configuration ranking</h2><div class='card'><table><tr><th>#</th><th class='l'>Configuration</th>"
-             "<th class='l'>Group</th><th>Mean ULV %</th><th>Min ULV %</th><th>Mean net leak</th><th>File</th>"
+             "<th class='l'>Group</th><th>Mean ULV %</th><th>Min ULV %</th><th>Mean net leak</th>"
+             "<th>Mean Paxson ULV %</th><th>Paxson bound</th><th>Exfil rate</th><th>File</th>"
              "<th>Detected by</th><th>Mean F1</th><th>Tunnel queries</th><th class='l'>Ended by</th></tr>"]
     for rank, r in enumerate(rows, 1):
         meter = f"<span class='meter'><i style='width:{min(100, r['mean_ulv'] or 0):.0f}%'></i></span>"
         parts.append(f"<tr><td>{rank}</td><td class='l'>{e(r['name'])}</td><td class='l'>{e(r['group'] if r['group'] != r['name'] else '')}</td>"
                      f"<td>{_pct(r['mean_ulv'])}{meter}</td><td>{_pct(r['min_ulv'])}</td>"
                      f"<td>{fmt_bytes(r['mean_net']) if r['mean_net'] is not None else '–'}</td>"
+                     f"<td>{_pct(r['mean_paxson_ulv'])}</td><td>{_bytes(r['paxson'])}</td>"
+                     f"<td>{_bytes(r['rate']) + '/s' if r['rate'] is not None else '–'}</td>"
                      f"<td>{fmt_bytes(r['file']) if r['file'] else '–'}</td><td>{r['detected']} / {r['ran']}</td>"
                      f"<td>{_fmt(r['mean_f1'])}</td><td>{r['tunnel_queries'] if r['tunnel_queries'] is not None else '–'}</td>"
                      f"<td class='l'>{e(_ended_by(r['config']))}</td></tr>")
@@ -621,7 +641,7 @@ def render_html(run_dir: Path, state: dict, charts: list) -> Path:
 
     for section, title, wide in (("bars", "Metrics by configuration", True),
                                  ("heatmaps", "Heatmaps: detector × configuration", True),
-                                 ("tradeoff", "Detection trade-off", False), ("sweeps", "Sweeps", False)):
+                                 ("tradeoff", "Leakage over false alarms", False), ("sweeps", "Sweeps", False)):
         cards = _chart_cards(charts, section, wide)
         if cards:
             parts.append(f"<h2>{title}</h2>{cards}")
