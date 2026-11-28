@@ -114,6 +114,7 @@ const state = {
   configSort: {key: "mean_paxson_leak", dir: "desc"},   // configuration ranking: most exfiltrated bytes first
   paxsonSort: {key: "I", dir: "desc"},           // Paxson ranking: largest bound first
   tradeoff: {y: "paxson_up_bytes", mode: "means"},  // leakage over false alarms
+  compare: {mode: "detectors", a: {}, b: {}, metric: "f1"},  // compare card; a/b remembered per mode
   showTable: false, lastControlId: null, timer: null,
   followLatest: true,   // switch to a newly started run unless an older run was picked
 };
@@ -781,7 +782,7 @@ function renderBenignRanking() {
 // A benign-only run has no tunnel windows: hide the views that only tunnel traffic fills.
 function renderTunnelCards() {
   const only = isBenignOnly(state.run);
-  for (const id of ["results-card", "heat-card", "configrank-card", "paxsonrank-card", "tradeoff-card", "sweeps-card"]) $(id).hidden = only;
+  for (const id of ["results-card", "heat-card", "configrank-card", "compare-card", "paxsonrank-card", "tradeoff-card", "sweeps-card"]) $(id).hidden = only;
 }
 
 // Configuration ranking: which finished tunnel configuration exfiltrated the most data
@@ -876,6 +877,155 @@ function renderPaxsonRanking() {
         state.paxsonAll ? `Show the top ${LIMIT} only` : `Show all ${rows.length} rows`}</button></td></tr>` : "");
 }
 
+// Compare: two detectors over the finished tunnel configurations, or two configurations over the
+// detectors. better: which direction is better for a DETECTOR (higher F1, lower leak). In the
+// configuration mode the "harder" configuration is the one that is worse for the detector.
+const COMPARE_METRICS = [
+  {key: "f1", label: "F1", better: "higher", fmt: v => v.toFixed(3), axis: v => v.toFixed(1), max: 1},
+  {key: "paxson_up_bytes", label: "Paxson leak", better: "lower", fmt: TF.fmtBytes},
+  {key: "net_up_bytes", label: "Net leak", better: "lower", fmt: TF.fmtBytes},
+  {key: "precision", label: "Precision", better: "higher", fmt: v => v.toFixed(3), axis: v => v.toFixed(1), max: 1},
+  {key: "recall", label: "Recall", better: "higher", fmt: v => v.toFixed(3), axis: v => v.toFixed(1), max: 1},
+  {key: "fpr", label: "FPR", better: "lower", fmt: v => v.toPrecision(3), detectorsOnly: true},
+  {key: "runtime", label: "Runtime", better: "lower", fmt: v => `${v.toFixed(1)} s`, detectorsOnly: true},
+];
+// Columns of the per-row table (a subset, to keep it readable).
+const COMPARE_TABLE = ["f1", "paxson_up_bytes", "net_up_bytes", "recall", "fpr"];
+
+// "a", "b" or null (tie or a value missing) for the side that is better for the detector.
+function betterSide(m, va, vb) {
+  if (va == null || vb == null) return null;
+  const tol = 1e-9 * Math.max(1, Math.abs(va), Math.abs(vb));
+  if (Math.abs(va - vb) <= tol) return null;
+  return (m.better === "higher") === (va > vb) ? "a" : "b";
+}
+
+function renderCompare() {
+  const run = state.run, cmp = state.compare, {configs, sections} = finishedConfigs(run), dets = detectors(run);
+  const byDetectors = cmp.mode === "detectors";
+  const options = byDetectors ? dets : configs.map(c => c.name);
+  $("cmp-mode").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", b.dataset.mode === cmp.mode));
+  const empty = text => {
+    $("cmp-summary").innerHTML = `<tr><td class="muted">${text}</td></tr>`;
+    for (const id of ["cmp-table", "cmp-metric"]) $(id).innerHTML = "";
+    $("cmp-facts").hidden = true; $("cmp-chart-title").textContent = ""; $("cmp-table-title").textContent = "";
+    TF.empty($("chart-cmp"), text);
+  };
+  // Selections: keep the user's choice per mode, default to the first two options.
+  let a = cmp.a[cmp.mode], b = cmp.b[cmp.mode];
+  if (!options.includes(a)) a = options[0];
+  if (!options.includes(b) || b === a) b = options.find(o => o !== a);
+  cmp.a[cmp.mode] = a; cmp.b[cmp.mode] = b;
+  const fill = (id, value) => {
+    $(id).innerHTML = options.map(o => `<option value="${TF.esc(o)}"${o === value ? " selected" : ""}>${TF.esc(o)}</option>`).join("");
+  };
+  fill("cmp-a", a); fill("cmp-b", b);
+  const colorA = byDetectors ? detectorColor(a) : TF.series(0), colorB = byDetectors ? detectorColor(b) : TF.series(1);
+  $("cmp-a-swatch").style.background = colorA; $("cmp-b-swatch").style.background = colorB;
+  $("cmp-sub").textContent = byDetectors
+    ? "which detector did better in what, against which configuration"
+    : "which configuration was harder for each detector (lower F1, more bytes leaked)";
+  if (options.length < 2) return empty(byDetectors ? "Needs two detectors" : "Needs two finished tunnel configurations");
+
+  const metrics = COMPARE_METRICS.filter(m => byDetectors || !m.detectorsOnly);
+  if (!metrics.some(m => m.key === cmp.metric)) cmp.metric = metrics[0].key;
+  const metric = metrics.find(m => m.key === cmp.metric);
+  const confA = configs.find(c => c.name === a), confB = configs.find(c => c.name === b);
+  // Rows: configurations (two detectors) or detectors (two configurations); value(row, side, key).
+  const rows = byDetectors ? configs.map(c => ({name: c.name, entry: c})) : dets.map(d => ({name: d}));
+  const value = (row, side, key) => byDetectors ? valueOf(row.entry, side === "a" ? a : b, key)
+                                                : valueOf(side === "a" ? confA : confB, row.name, key);
+  const nameA = TF.esc(a), nameB = TF.esc(b);
+  // The winner of a metric, phrased for the mode: the better detector, or the configuration that was harder.
+  const winner = (m, va, vb) => {
+    const side = betterSide(m, va, vb);
+    return byDetectors ? side : side && (side === "a" ? "b" : "a");
+  };
+
+  // Summary per metric: means and wins over the rows.
+  const mean = v => { const x = v.filter(y => y != null); return x.length ? x.reduce((s, y) => s + y, 0) / x.length : null; };
+  const summary = metrics.map(m => {
+    let wa = 0, wb = 0, ties = 0;
+    for (const r of rows) {
+      const va = value(r, "a", m.key), vb = value(r, "b", m.key);
+      if (va == null || vb == null) continue;
+      const w = winner(m, va, vb);
+      if (w === "a") wa++; else if (w === "b") wb++; else ties++;
+    }
+    const ma = mean(rows.map(r => value(r, "a", m.key))), mb = mean(rows.map(r => value(r, "b", m.key)));
+    return {m, ma, mb, wa, wb, ties, overall: winner(m, ma, mb)};
+  }).filter(s => s.ma != null || s.mb != null);
+  const verdict = w => w === "a" ? `<b>A</b> · ${nameA}` : w === "b" ? `<b>B</b> · ${nameB}` : "tie";
+  const rowsLabel = byDetectors ? "configurations" : "detectors";
+  const winLabel = byDetectors ? "better in" : "harder for";
+  $("cmp-summary").innerHTML = `<tr><th class="l">Metric</th><th>A · ${nameA}</th><th>B · ${nameB}</th>
+      <th title="${rowsLabel} where A was ${byDetectors ? "better" : "harder"}">A ${winLabel}</th>
+      <th title="${rowsLabel} where B was ${byDetectors ? "better" : "harder"}">B ${winLabel}</th><th>Tie</th>
+      <th class="l">${byDetectors ? "Better on average" : "Harder on average"}</th></tr>`
+    + summary.map(s => {
+      const cls = side => s.overall === side ? "win" : s.overall ? "lose" : "";
+      return `<tr><td class="l">${s.m.label} <span class="muted small">${s.m.better} is better${byDetectors ? "" : " for the detector"}</span></td>
+        <td class="mono ${cls("a")}">${show(s.ma, s.m.fmt)}</td><td class="mono ${cls("b")}">${show(s.mb, s.m.fmt)}</td>
+        <td class="mono">${s.wa} / ${rows.length}</td><td class="mono">${s.wb} / ${rows.length}</td><td class="mono">${s.ties}</td>
+        <td class="l">${verdict(s.overall)}</td></tr>`;
+    }).join("");
+
+  // Configuration facts side by side (two configurations).
+  $("cmp-facts").hidden = byDetectors;
+  if (!byDetectors) {
+    const stat = (c, k) => c?.dataset_statistics?.[k] ?? null;
+    const detected = c => (c?.detectors || []).filter(d => (d.tp ?? 0) > 0).length;
+    const fact = (label, fa, fb) => `<div class="mini-kpi"><div class="kpi-label">${label}</div>
+      <div class="kpi-value mono small">A ${fa}<br>B ${fb}</div></div>`;
+    $("cmp-facts").innerHTML =
+      fact("Paxson bound", show(stat(confA, "paxson_bound_bytes"), TF.fmtBytes), show(stat(confB, "paxson_bound_bytes"), TF.fmtBytes))
+      + fact("Exfil rate", show(stat(confA, "exfil_rate_bytes_per_s"), v => `${TF.fmtBytes(v)}/s`),
+             show(stat(confB, "exfil_rate_bytes_per_s"), v => `${TF.fmtBytes(v)}/s`))
+      + fact("Tunnel queries", show(stat(confA, "tunnel_queries"), TF.fmtCompact), show(stat(confB, "tunnel_queries"), TF.fmtCompact))
+      + fact("File", show(stat(confA, "exfil_file_bytes"), TF.fmtBytes), show(stat(confB, "exfil_file_bytes"), TF.fmtBytes))
+      + fact("Window", confA?.started && confA?.finished ? TF.fmtDuration((parseTime(confA.finished) - parseTime(confA.started)) / 1000) : "–",
+             confB?.started && confB?.finished ? TF.fmtDuration((parseTime(confB.finished) - parseTime(confB.started)) / 1000) : "–")
+      + fact("Detected by", `${detected(confA)} / ${dets.length}`, `${detected(confB)} / ${dets.length}`);
+  }
+
+  // Chart: the chosen metric per row, A next to B.
+  $("cmp-metric").innerHTML = metrics.map(m => `<button data-key="${m.key}" aria-pressed="${m.key === metric.key}">${m.label}</button>`).join("");
+  $("cmp-chart-title").textContent = `${metric.label} per ${byDetectors ? "configuration" : "detector"} (${metric.better} is better for the detector)`;
+  const SER = [`A · ${a}`, `B · ${b}`];
+  TF.bars($("chart-cmp"), {
+    label: `${metric.label}: ${a} vs. ${b}`, seriesNames: SER, colorOf: n => n === SER[0] ? colorA : colorB,
+    yMax: metric.max, yFmt: metric.axis || metric.fmt, sections: byDetectors ? sections : null,
+    groups: rows.map(r => ({name: r.name, values: {[SER[0]]: value(r, "a", metric.key), [SER[1]]: value(r, "b", metric.key)}})),
+  });
+
+  // Table: every row with A and B per metric; the winning value in bold, plus an overall winner
+  // (more metrics won; F1 decides a draw).
+  const cols = COMPARE_TABLE.map(k => metrics.find(m => m.key === k)).filter(Boolean);
+  $("cmp-table-title").textContent = byDetectors ? "Per configuration" : "Per detector";
+  const groupOf = new Map((run.config_groups || []).map(g => [g.name, g.group]));
+  let last = null;
+  $("cmp-table").innerHTML = `<tr><th class="l">${byDetectors ? "Configuration" : "Detector"}</th>`
+    + cols.map(m => `<th>${m.label} A</th><th>${m.label} B</th>`).join("")
+    + `<th class="l">${byDetectors ? "Better" : "Harder"}</th></tr>`
+    + rows.map(r => {
+      let wa = 0, wb = 0, f1 = null;
+      const cells = cols.map(m => {
+        const va = value(r, "a", m.key), vb = value(r, "b", m.key), w = winner(m, va, vb);
+        if (w === "a") wa++; else if (w === "b") wb++;
+        if (m.key === "f1") f1 = w;
+        const cls = side => w === side ? "win" : w ? "lose" : "";
+        return `<td class="mono ${cls("a")}">${show(va, m.fmt)}</td><td class="mono ${cls("b")}">${show(vb, m.fmt)}</td>`;
+      }).join("");
+      const overall = wa > wb ? "a" : wb > wa ? "b" : f1;
+      const tally = wa + wb ? ` <span class="muted small">${wa}–${wb}</span>` : "";
+      const g = byDetectors ? groupOf.get(r.name) : null;
+      const head = byDetectors && sections && g !== last ? `<tr class="group-row"><td class="l" colspan="${2 * cols.length + 2}">${TF.esc(g || "")}</td></tr>` : "";
+      last = g;
+      const swatch = byDetectors ? "" : `<span class="swatch" style="background:${detectorColor(r.name)}"></span>`;
+      return `${head}<tr><td class="l">${swatch}${TF.esc(r.name)}</td>${cells}<td class="l">${overall ? (overall === "a" ? "A" : "B") : "tie"}${tally}</td></tr>`;
+    }).join("");
+}
+
 function renderLog() {
   const el = $("log");
   const raw = state.log.text[state.log.tab]
@@ -891,7 +1041,7 @@ function renderAll() {
   if (!state.run) return;
   renderTop(); renderWarnings(); renderKPIs(); renderTimes(); renderCurrent(); renderTunnelCards();
   renderTraffic(); renderResources(); renderResults(); renderBreakdown();
-  renderHeat(); renderDetectors(); renderConfigRanking(); renderPaxsonRanking(); renderTradeoff(); renderSweeps(); renderRecords();
+  renderHeat(); renderDetectors(); renderConfigRanking(); renderCompare(); renderPaxsonRanking(); renderTradeoff(); renderSweeps(); renderRecords();
 }
 
 function renderEmpty() {
@@ -968,6 +1118,29 @@ $("config-rank").addEventListener("click", ev => {
   const col = CONFIG_COLUMNS.find(c => c.key === b.dataset.csort), same = state.configSort.key === col.key;
   state.configSort = {key: col.key, dir: same ? (state.configSort.dir === "asc" ? "desc" : "asc") : col.evasive};
   if (state.run) renderConfigRanking();
+});
+$("cmp-mode").addEventListener("click", ev => {
+  const b = ev.target.closest("button[data-mode]"); if (!b) return;
+  state.compare.mode = b.dataset.mode;
+  if (state.run) renderCompare();
+});
+for (const side of ["a", "b"]) {
+  $(`cmp-${side}`).addEventListener("change", ev => {
+    const cmp = state.compare, other = side === "a" ? "b" : "a";
+    if (ev.target.value === cmp[other][cmp.mode]) cmp[other][cmp.mode] = cmp[side][cmp.mode];  // picking the other side swaps
+    cmp[side][cmp.mode] = ev.target.value;
+    if (state.run) renderCompare();
+  });
+}
+$("cmp-swap").addEventListener("click", () => {
+  const cmp = state.compare;
+  [cmp.a[cmp.mode], cmp.b[cmp.mode]] = [cmp.b[cmp.mode], cmp.a[cmp.mode]];
+  if (state.run) renderCompare();
+});
+$("cmp-metric").addEventListener("click", ev => {
+  const b = ev.target.closest("button[data-key]"); if (!b) return;
+  state.compare.metric = b.dataset.key;
+  if (state.run) renderCompare();
 });
 for (const [id, key] of [["tradeoff-y", "y"], ["tradeoff-mode", "mode"]]) {
   $(id).addEventListener("click", ev => {
