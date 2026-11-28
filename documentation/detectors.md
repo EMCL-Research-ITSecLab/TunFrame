@@ -27,7 +27,17 @@ Registered domains are computed with `tldextract` against the ICANN section of t
 
 ### What reaches `detect()`
 
-Events without a query name are skipped for all detectors. Lines whose query name breaks the DNS name rules (no valid FQDN per the `fqdn` package, e.g. an underscore or an over-long label, or no registered domain) are **dropped** as malformed: for every detector, the ground-truth counts and the Paxson bound. Each phase records them per registered domain, with the broken rules and a few names as captured, in the window file (`dataset_statistics.dropped_names`, see [Output](output.md#window-files)) and as one summary line in the run log, so a run shows afterwards which domains did not match the rules. For every other line, per detector:
+Events without a query name are skipped for all detectors. Every other query name, as captured, falls into one of three classes (`query_name_problem()` in [`feature_extraction.py`](../detection/detector_base/feature_extraction.py)):
+
+| Class | Example | What happens |
+| --- | --- | --- |
+| Only DNS characters: ASCII letters, digits, `-`, `_`, dots between labels | `www.example.com`, `_dmarc.example.com`, `_ldap._tcp.corp.de`, labels over 63 characters | Evaluated normally (below) |
+| **Non-DNS character**: anything else, e.g. non-ASCII letters, `U+FFFD` from undecodable bytes, control characters, spaces, `*`, `/`, the backslash escapes the collector writes for special bytes | `tä.tunnel.com`, `a\200b.example.com` | **Wartime (every tunnel window and the benign-only window): malformed-name rule.** The registered domain is added to the alarms of **every** detector (unless allowlisted), as if each had flagged it; the line counts as a normal line (query, tunnel query) but never reaches `detect()`, the DNSExfiltrator decoder or the Paxson bound. A run-log line names each domain flagged this way, and each result lists them in `rule_alarms` / `rule_alarm_count` (they are part of `alarms_raised`, TP and FP). **Peacetime:** dropped, no alarm (so it never ends up in an allowlist) |
+| Empty label (`a..b.example.com`, a leading dot), or no registered domain (`localhost`, mDNS `….local`) | | Dropped for every detector, the counts and the Paxson bound |
+
+Every phase records the affected lines per registered domain, with the broken rules, whether the rule raised an alarm, and a few names as captured, in the window file (`dataset_statistics.dropped_names`, see [Output](output.md#window-files)) and as one summary line in the run log, so a run shows afterwards which domains did not match the rules. Names with underscores or long labels used to be dropped as well; since they now reach the detectors, FPR and TN are not directly comparable with runs from before this change.
+
+For every line that is evaluated normally, per detector:
 
 1. If its registered domain is in the detector's **allowlist**, `detect()` is not called. Tunnel traffic skipped this way is counted separately (`allowlisted_tunnel_*`) and counts as leaked.
 2. If the detector has **already flagged** the domain in the current phase, `detect()` is not called either; the decision for that domain is final (counted as `alarmed_lines_skipped`).
@@ -59,7 +69,7 @@ After every window `Detector.evaluate()` classifies every registered domain seen
 
 Tunneling domains are the window's ground truth (see [Run lifecycle](run-lifecycle.md#4-tunnel-windows-wartime)) that actually appeared in it; if no tunnel traffic appeared, there are none. Alarms on allowlisted domains are discarded.
 
-From these: `precision`, `recall` (= `tpr`), `f1`, `fpr` = FP / (FP + TN), `accuracy`. All are 0 when undefined. The lists `alarms_raised`, `true_positives_list`, `false_positives_list` and `false_negatives_list` are stored as well.
+From these: `precision`, `recall` (= `tpr`), `f1`, `fpr` = FP / (FP + TN), `accuracy`. All are 0 when undefined. The lists `alarms_raised`, `true_positives_list`, `false_positives_list` and `false_negatives_list` are stored as well, plus `rule_alarms` and `rule_alarm_count`: the alarms the malformed-name rule raised (see [What reaches `detect()`](#what-reaches-detect)), so a detector's own alarms can be told apart.
 
 ### Leakage
 
@@ -100,7 +110,7 @@ Queries are grouped per client and registered domain (eTLD+1) and sorted by capt
 | DNSExfiltrator window, encoding `base32`, `base32map` or `hex` | lowercase | The client lowercases every query |
 | Tunnel replay, benign traffic, `subdomain_case` `preserve`, `lowercase` or `uppercase` | keep | The encoding of a recorded tool is unknown; `lowercase` and `uppercase` only change the defender's log view |
 
-With case kept, the name is the whole query name as captured, because the case of the registered domain itself carries information; lowercased, it is the query name minus the registered domain. A DNSExfiltrator configuration whose case cannot be decided aborts the run at setup. The metric reads names as captured, before `global.subdomain_case` rewrites them for the detectors. Lines with malformed names are dropped for it exactly as for the detectors (see [What reaches `detect()`](#what-reaches-detect)).
+With case kept, the name is the whole query name as captured, because the case of the registered domain itself carries information; lowercased, it is the query name minus the registered domain. A DNSExfiltrator configuration whose case cannot be decided aborts the run at setup. The metric reads names as captured, before `global.subdomain_case` rewrites them for the detectors. Lines with malformed names never enter it, including those that raise the malformed-name rule (see [What reaches `detect()`](#what-reaches-detect)).
 
 The window file stores the statistics per domain and per group in `dataset_statistics` and the parameters, library versions and the case decision with its reason in `metadata.paxson_bound` (see [Output](output.md#window-files)).
 

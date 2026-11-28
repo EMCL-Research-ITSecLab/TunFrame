@@ -12,7 +12,8 @@ import threading
 import logging
 from detection.detector_base.readfile import log_end_offset
 from detection.detector_base.feature_extraction import (
-    get_registered_domain, load_domain_list, is_response, get_fqdn, validate_fqdn,
+    get_registered_domain, load_domain_list, is_response, get_fqdn,
+    query_name_problem, AUTO_ALARM_PROBLEMS,
     query_payload_bytes, answer_payload_bytes,
     DEFAULT_SUBDOMAIN_CASE, apply_subdomain_case_to_event,
 )
@@ -60,15 +61,28 @@ def save_results(results_file: str, results: list, metadata: dict) -> None:
     logger.info(f"[+] Results saved to {results_file}")
 
 
-class DroppedNames:
-    """Lines dropped because their query name breaks the DNS name rules.
+def _printable(text) -> str:
+    """``text`` with non-printable characters escaped, so names from the traffic cannot drive the terminal."""
+    return "".join(c if c.isprintable() else f"\\x{ord(c):02x}" for c in str(text))
 
-    A line is dropped (for every detector, the ground-truth counts and the
-    Paxson bound) when its query name is no valid FQDN (``validate_fqdn``:
-    label syntax and lengths) or has no registered domain (eTLD+1). This
-    keeps, per registered domain, how many lines were dropped, why, and a few
-    names as captured, so a run shows afterwards which domains did not match
-    the rules. ``log_summary()`` writes one line per phase to the run log.
+
+# Reasons recorded in dropped_names, by query_name_problem() result.
+_PROBLEM_REASONS = {"non_dns_character": "non-DNS character", "empty_label": "empty label"}
+
+
+class DroppedNames:
+    """Lines whose query name does not fit the DNS name rules (``query_name_problem()``).
+
+    * Names with an empty label, or without a registered domain (eTLD+1), are
+      dropped for every detector, the ground-truth counts and the Paxson bound.
+    * Names with non-DNS characters are dropped as well in peacetime; in
+      wartime they raise an alarm on their registered domain for every
+      detector (malformed-name rule, ``auto_alarm``) and are counted, but
+      never reach ``detect()`` or the Paxson bound.
+
+    This keeps, per registered domain, how many lines were affected, why, and
+    a few names as captured, so a run shows afterwards which domains did not
+    match the rules. ``log_summary()`` writes one line per phase to the run log.
     """
     NO_DOMAIN = "(no registered domain)"
     MAX_DOMAINS = 1000   # further domains are only counted (other_domains_lines)
@@ -79,7 +93,7 @@ class DroppedNames:
         self.lines = self.queries = self.tunnel_lines = self.other_domains_lines = 0
         self.by_domain = {}
 
-    def add(self, logline: dict, qname, domain: str, valid_fqdn: bool) -> None:
+    def add(self, logline: dict, qname, domain: str, problem, auto_alarm: bool = False) -> None:
         response = is_response(logline)
         tunnel = bool(domain) and domain in self.tunneling_domains
         self.lines += 1
@@ -91,11 +105,14 @@ class DroppedNames:
             if len(self.by_domain) >= self.MAX_DOMAINS:
                 self.other_domains_lines += 1
                 return
-            entry = self.by_domain[key] = {"lines": 0, "queries": 0, "tunnel": tunnel, "reasons": {}, "examples": []}
+            entry = self.by_domain[key] = {"lines": 0, "queries": 0, "tunnel": tunnel, "reasons": {},
+                                           "auto_alarm": False, "examples": []}
         entry["lines"] += 1
         entry["queries"] += not response
-        # Every rule the name breaks is counted (a name can break both).
-        for reason, broken in (("invalid FQDN", not valid_fqdn), ("no registered domain", not domain)):
+        entry["auto_alarm"] = entry["auto_alarm"] or auto_alarm
+        # Every rule the name breaks is counted (a name can break two).
+        for reason, broken in ((_PROBLEM_REASONS.get(problem, problem), bool(problem)),
+                               ("no registered domain", not domain)):
             if broken:
                 entry["reasons"][reason] = entry["reasons"].get(reason, 0) + 1
         if qname not in entry["examples"] and len(entry["examples"]) < self.MAX_EXAMPLES:
@@ -111,13 +128,12 @@ class DroppedNames:
     def log_summary(self, phase: str) -> None:
         if not self.lines:
             return
-        # The names come from the traffic: escape control characters so they cannot drive the terminal.
-        safe = lambda text: "".join(c if c.isprintable() else f"\\x{ord(c):02x}" for c in str(text))
-        top = ", ".join(f"{safe(d)} ({e['lines']}{', tunnel' if e['tunnel'] else ''})"
+        top = ", ".join(f"{_printable(d)} ({e['lines']}{', tunnel' if e['tunnel'] else ''}"
+                        f"{', flagged' if e['auto_alarm'] else ''})"
                         for d, e in list(self.as_counts()["dropped_names"].items())[:10])
         more = f", +{len(self.by_domain) - 10} more" if len(self.by_domain) > 10 else ""
         log = logger.warning if self.tunnel_lines else logger.info
-        log(f"[!] {phase}: dropped {self.lines} lines with malformed query names ({self.queries} queries, "
+        log(f"[!] {phase}: {self.lines} lines with malformed query names ({self.queries} queries, "
             f"{len(self.by_domain)} domains, {self.tunnel_lines} lines to tunneling domains): {top}{more}")
 
 
@@ -176,10 +192,11 @@ def _run_peacetime(detectors: list, log_generator, tunneling_domains: set, subdo
         if domain in tunneling_domains:
             logger.warning(f"[!] WARNING! Tunneling domain {domain} seen during peacetime!")
 
-        valid = validate_fqdn(logline)
-        if not valid or not domain:
-            dropped.add(logline, raw_qname, domain, valid)
-            logger.debug(f"[!] Invalid FQDN detected: {get_fqdn(logline)}")
+        # Peacetime drops every malformed name; the malformed-name rule alarms only in wartime.
+        problem = query_name_problem(raw_qname)
+        if problem or not domain:
+            dropped.add(logline, raw_qname, domain, problem)
+            logger.debug(f"[!] Malformed query name dropped: {_printable(raw_qname)}")
             continue
         
         # Only update progress every 100 lines
@@ -312,17 +329,16 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
                 continue
 
             domain = get_registered_domain(logline)
-        
-            valid = validate_fqdn(logline)
-            if not valid or domain == "":
+            # Judged on the name as captured (before the case rewrite), see query_name_problem().
+            problem = query_name_problem(raw_qname)
+            rule_alarm = bool(domain) and problem in AUTO_ALARM_PROBLEMS
+            if (problem or not domain) and not rule_alarm:
                 # Malformed: dropped for the detectors, the counts and the Paxson bound.
-                dropped.add(logline, raw_qname, domain, valid)
-                logger.debug(f"[!] Invalid FQDN detected: {get_fqdn(logline)}")
+                dropped.add(logline, raw_qname, domain, problem)
+                logger.debug(f"[!] Malformed query name dropped: {_printable(raw_qname)}")
                 continue
 
-
-            if domain:
-                alldomains.add(domain)
+            alldomains.add(domain)
 
             # Only update progress every 100 lines
             if logcount % 100 == 0:
@@ -344,30 +360,39 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
                     counts["tunnel_up_bytes"] += query_payload_bytes(logline)
                 logger.debug(f"[!] Tunneling seen...({domain})")
         
-            chunk = payload.classify(logline) if payload is not None and istunnel else None
-            if chunk is not None:
-                kind, key, size = chunk
-                counts[f"tunnel_{kind}_queries"] += 1
-                if kind == "data":
-                    if key in window_chunks:
-                        counts["tunnel_retried_queries"] += 1
-                    else:
-                        window_chunks.add(key)
-                        counts["tunnel_net_up_bytes"] += size
+            if rule_alarm:
+                # Malformed-name rule: a name with non-DNS characters (non-ASCII, control
+                # characters, escapes, ...) counts as detected by every detector. The line is
+                # counted above but never reaches detect(), the decoder or the Paxson bound.
+                dropped.add(logline, raw_qname, domain, problem, auto_alarm=True)
+                if any([detector.flag_malformed(domain) for detector in detectors]):
+                    logger.info(f"[!] {_printable(domain)}: query name with non-DNS characters "
+                                f"({_printable(raw_qname)[:80]}); flagged for all detectors (malformed-name rule)")
+            else:
+                chunk = payload.classify(logline) if payload is not None and istunnel else None
+                if chunk is not None:
+                    kind, key, size = chunk
+                    counts[f"tunnel_{kind}_queries"] += 1
+                    if kind == "data":
+                        if key in window_chunks:
+                            counts["tunnel_retried_queries"] += 1
+                        else:
+                            window_chunks.add(key)
+                            counts["tunnel_net_up_bytes"] += size
 
-            for detector in detectors:
-                detector.process_line(logline, istunnel)
+                for detector in detectors:
+                    detector.process_line(logline, istunnel)
 
-            if paxson is not None and istunnel and not response:
-                paxson.add_event(logline, raw_qname, domain, _leak_mask(detectors, domain))
+                if paxson is not None and istunnel and not response:
+                    paxson.add_event(logline, raw_qname, domain, _leak_mask(detectors, domain))
 
-            # Net leakage per detector: data chunks that passed before its alarm
-            # (same rule as traffic_volume_up_bytes: the alarming line is not counted).
-            if chunk is not None and chunk[0] == "data":
-                for i, detector in enumerate(detectors):
-                    if domain not in detector.alarms and chunk[1] not in detector_chunks[i]:
-                        detector_chunks[i].add(chunk[1])
-                        detector_net[i] += chunk[2]
+                # Net leakage per detector: data chunks that passed before its alarm
+                # (same rule as traffic_volume_up_bytes: the alarming line is not counted).
+                if chunk is not None and chunk[0] == "data":
+                    for i, detector in enumerate(detectors):
+                        if domain not in detector.alarms and chunk[1] not in detector_chunks[i]:
+                            detector_chunks[i].add(chunk[1])
+                            detector_net[i] += chunk[2]
 
             done = True
 

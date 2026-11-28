@@ -36,7 +36,7 @@ SUMMARY_KEYS = (
     "ulv_percent", "ulv_basis", "dlv_percent",
     "paxson_up_bytes", "paxson_ulv_percent", "exfil_rate_bytes_per_s",
     "runtime", "avg_process_time_ms", "processed_lines",
-    "fp_domains_per_hour", "allowlist_size", "total_alarms",
+    "fp_domains_per_hour", "allowlist_size", "total_alarms", "rule_alarm_count",
 )
 # Per-group and per-name details stay in the window file (configs/); run.json, which the dashboard
 # polls, keeps only their size.

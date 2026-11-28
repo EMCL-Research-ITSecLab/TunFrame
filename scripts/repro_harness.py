@@ -758,10 +758,10 @@ check("V5 tunnel_server_ip no longer needed",
       "ignored=%s unknown=%s" % (('traffic', 'tunnel', 'tunnel_server_ip') in main.IGNORED_CONFIG_KEYS, _v5_unknown))
 
 # P1: Paxson bound wired into run_wartime. The raw (case-preserved) name is measured, a query with an
-# invalid FQDN is dropped (and recorded with its domain), the alarming line and later lines do not count
+# empty label is dropped (and recorded with its domain), the alarming line and later lines do not count
 # for the detector, the rate is the same for all detectors, and the window statistics reach the counts.
 _px_lines = [evt('AbCdEf%02d.tunnel.com' % i, ts='2026-11-24T10:00:%02d.000000000Z' % i) for i in range(10)]
-_px_lines.insert(3, evt('bad_label.tunnel.com', ts='2026-11-24T10:00:02.500000000Z'))
+_px_lines.insert(3, evt('bad..label.tunnel.com', ts='2026-11-24T10:00:02.500000000Z'))
 ev.wartime_stop_event.clear()
 _px_win = main.paxson_window_for({'global': {'subdomain_case': 'lowercase'}}, {'tunnel.com'}, "replay")
 _px = ev.run_wartime([Never(), FlagTunnel()], gen(_px_lines), {'tunnel.com'}, set(), paxson=_px_win,
@@ -769,7 +769,7 @@ _px = ev.run_wartime([Never(), FlagTunnel()], gen(_px_lines), {'tunnel.com'}, se
 _pc, (_pn, _pf) = _px[5], _px[0]
 _px_drop = _pc.get('dropped_names', {}).get('tunnel.com', {})
 _px_ok = (_pc['paxson_tunnel_queries'] == 10 and _pc['dropped_tunnel_lines'] == 1
-          and _px_drop.get('examples') == ['bad_label.tunnel.com'] and _px_drop.get('reasons') == {'invalid FQDN': 1}
+          and _px_drop.get('examples') == ['bad..label.tunnel.com'] and _px_drop.get('reasons') == {'empty label': 1}
           and _pn['paxson_up_bytes'] == _pc['paxson_bound_bytes'] > 0 and _pf['paxson_up_bytes'] == 0
           and _pn['exfil_rate_bytes_per_s'] == _pf['exfil_rate_bytes_per_s'] == _pc['paxson_bound_bytes'] / 9
           and _pc['paxson_groups'][0]['case'] == 'keep' and _pc['paxson_metadata']['case']['tunnel.com']['case'] == 'keep')
@@ -914,16 +914,56 @@ check("TR1 several tunnel pcaps, one window each",
 
 # N1: malformed names are dropped and recorded per registered domain (also without an eTLD+1).
 ev.wartime_stop_event.clear()
-_dn = ev.run_wartime([Never()], gen([evt('ok.example.com'), evt('bad_x.example.com'), evt('bad_y.example.com'),
-                                     evt('localhost'), evt('bad_z.tunnel.com')]), {'tunnel.com'}, set())[5]
+_dn = ev.run_wartime([Never()], gen([evt('ok.example.com'), evt('a..x.example.com'), evt('a..y.example.com'),
+                                     evt('localhost'), evt('a..z.tunnel.com')]), {'tunnel.com'}, set())[5]
 _dn_names = _dn['dropped_names']
 check("N1 dropped malformed names recorded",
       (_dn['dropped_lines'], _dn['dropped_tunnel_lines'], _dn['total_queries']) == (4, 1, 1)
       and list(_dn_names) == ['tunnel.com', 'example.com', '(no registered domain)']
-      and _dn_names['example.com']['examples'] == ['bad_x.example.com', 'bad_y.example.com']
-      and _dn_names['(no registered domain)']['reasons'] == {'invalid FQDN': 1, 'no registered domain': 1},
+      and _dn_names['example.com']['examples'] == ['a..x.example.com', 'a..y.example.com']
+      and _dn_names['example.com']['reasons'] == {'empty label': 2}
+      and _dn_names['(no registered domain)']['reasons'] == {'no registered domain': 1},
       "dropped=%s tunnel=%s kept queries=%s domains=%s" % (_dn['dropped_lines'], _dn['dropped_tunnel_lines'],
                                                           _dn['total_queries'], list(_dn_names)))
+# MA1: malformed-name rule. In wartime a query name with non-DNS characters (non-ASCII, U+FFFD,
+# control characters, spaces, collector escapes, '*') raises an alarm on its registered domain for
+# every detector and is counted, but never reaches detect(); allowlisted domains never alarm.
+# Underscore names and long labels reach detect(); empty labels and names without a registered
+# domain are dropped without alarm. Peacetime drops non-DNS names without alarm.
+class Count(Detector):
+    def __init__(self):
+        super().__init__(); self.seen = []
+    def detect(self, logline):
+        self.seen.append(logline['dns']['qname'])
+_ma_names = ['t\u00e4.tunnel.com', 'x\ufffdy.other.org', 'c\x01d.third.net', 'a b.fourth.io', 'a\\200b.fifth.de',
+             '*.sixth.com', 'q\u00fc.allowed.com', '_dmarc.example.com', 'a' * 70 + '.example.com',
+             'a..b.example.com', 'localhost']
+_ma_dets = [Count(), Count()]
+for _d in _ma_dets:
+    _d.allowlist = {'allowed.com'}
+ev.wartime_stop_event.clear()
+_ma = ev.run_wartime(_ma_dets, gen([evt(n) for n in _ma_names]), {'tunnel.com'}, set(),
+                     stop_when_all_detected=False)
+_ma_r, _ma_c = _ma[0], _ma[5]
+_ma_flagged = {'tunnel.com', 'other.org', 'third.net', 'fourth.io', 'fifth.de', 'sixth.com'}
+_ma_names_dropped = _ma_c['dropped_names']
+_pt = [Count()]
+ev.peacetime_stop_event.clear()
+def _pt_gen():
+    yield evt('t\u00e4.tunnel.com'); yield evt('ok.example.com'); ev.peacetime_stop_event.set()
+    while True: yield None
+_pt_res = ev.run_peacetime(_pt, _pt_gen(), set())
+check("MA1 non-DNS characters raise an alarm for every detector (wartime only)",
+      all(set(r['rule_alarms']) == _ma_flagged and r['rule_alarm_count'] == 6 and r['tp'] == 1
+          and set(r['false_positives_list']) == _ma_flagged - {'tunnel.com'} for r in _ma_r)
+      and all(d.seen == ['_dmarc.example.com', 'a' * 70 + '.example.com'] for d in _ma_dets)
+      and _ma_c['tunnel_queries'] == 1 and _ma[3] == {'tunnel.com'}
+      and _ma_names_dropped['tunnel.com']['auto_alarm'] and _ma_names_dropped['tunnel.com']['reasons'] == {'non-DNS character': 1}
+      and not _ma_names_dropped['example.com']['auto_alarm'] and 'allowed.com' not in _ma_r[0]['alarms_raised']
+      and _pt[0].alarms == set() and _pt[0].seen == ['ok.example.com'],
+      "rule=%s tp=%s fp=%s seen=%s tunnel_q=%s peace_alarms=%s" % (_ma_r[0]['rule_alarms'], _ma_r[0]['tp'],
+          sorted(_ma_r[0]['false_positives_list']), [n[:12] for n in _ma_dets[0].seen], _ma_c['tunnel_queries'],
+          _pt[0].alarms))
 check("P2 Paxson compressors validated, metrics key known",
       _px_bad == [True, True] and main.config_paxson_compressors({}) == ('deflate', 'bzip2', 'ppmd')
       and main.unknown_config_keys({'metrics': {'paxson': {'compressors': ['ppmd']}}}) == [],
