@@ -47,6 +47,7 @@ from config.dns_config_generator import generate_all_configs, BIND_SERVERS, RNDC
 from detection.reporting import RunReport, ReportLogHandler
 from detection.monitoring import MetricsSampler, ControlWatcher
 from detection.exfil_payload import DNSExfilPayload
+from detection.paxson_bound import PaxsonWindow, parse_compressors, window_case
 from detection.report_charts import build_report, fmt_bytes
 
 CONFIG_PATH = PROJECT_ROOT / "config.yaml"
@@ -433,6 +434,21 @@ def config_subdomain_case(cfg: dict) -> str:
     return parse_subdomain_case(cfg_safe_get(cfg, ['global', 'subdomain_case']))
 
 
+def config_paxson_compressors(cfg: dict) -> tuple:
+    """Return ``metrics.paxson.compressors`` (default: deflate, bzip2, ppmd), see ``parse_compressors()``."""
+    return parse_compressors(cfg_safe_get(cfg, ['metrics', 'paxson', 'compressors']))
+
+
+def paxson_window_for(cfg: dict, domains, source: str, encoding: str = None) -> PaxsonWindow:
+    """Paxson collector for a window's tunnel domains.
+
+    ``source`` is ``dnsexfiltrator`` (the domains carry one transfer, case
+    follows the encoding), ``replay`` or ``other``; see ``resolve_case()``.
+    """
+    return PaxsonWindow(window_case(domains, config_subdomain_case(cfg), source, encoding),
+                        one_transfer=source == "dnsexfiltrator", compressors=config_paxson_compressors(cfg))
+
+
 def config_expansion_factor(config: dict) -> float:
     """Return the expansion factor for one DNSExfiltrator configuration.
 
@@ -610,9 +626,10 @@ def add_leak_shares(results: list, counts: dict) -> None:
     announced (``ulv_basis: "file"``). Otherwise, or if the size is unknown, it
     is the share of the window's raw tunnel uplink payload (query names) that
     passed before the alarm (``ulv_basis: "tunnel_payload"``). ``dlv_percent``
-    is the raw share for the downlink (answer records). Allowlisted tunnel
-    traffic never raises an alarm, so it counts as leaked. ``None`` when there
-    is nothing to relate to.
+    is the raw share for the downlink (answer records). ``paxson_ulv_percent``
+    is the detector's Paxson bound over the window's (``paxson_bound_bytes``).
+    Allowlisted tunnel traffic never raises an alarm, so it counts as leaked.
+    ``None`` when there is nothing to relate to.
     """
     up, down = counts.get("tunnel_up_bytes", 0), counts.get("tunnel_down_bytes", 0)
     file_bytes = counts.get("exfil_file_bytes") or counts.get("exfil_file_bytes_server")
@@ -626,6 +643,10 @@ def add_leak_shares(results: list, counts: dict) -> None:
             result["ulv_percent"] = min(100.0, 100.0 * lv_up / up) if up else None
             result["ulv_basis"] = "tunnel_payload"
         result["dlv_percent"] = min(100.0, 100.0 * lv_down / down) if down else None
+        paxson_total = counts.get("paxson_bound_bytes")
+        if result.get("paxson_up_bytes") is not None:
+            result["paxson_ulv_percent"] = (min(100.0, 100.0 * result["paxson_up_bytes"] / paxson_total)
+                                            if paxson_total else None)
 
 
 def net_volume_check(counts: dict, transfer_completed) -> str:
@@ -697,6 +718,7 @@ def build_and_save_metadata(
     responses are counted separately in ``counts``.
     """
     counts = counts or {}
+    paxson_metadata = counts.pop("paxson_metadata", None)
     add_leak_shares(results, counts)
     total_queries = counts.get("total_queries", 0)
     tunnel_queries = counts.get("tunnel_queries", 0)
@@ -746,7 +768,10 @@ def build_and_save_metadata(
             **{key: counts[key] for key in (
                 "tunnel_net_up_bytes", "tunnel_data_queries", "tunnel_init_queries", "tunnel_dilution_queries",
                 "tunnel_retried_queries", "exfil_file_bytes", "exfil_file_bytes_server", "init_encoding",
-                "source_file_bytes", "net_volume_check", "window_seconds") if key in counts},
+                "source_file_bytes", "net_volume_check", "window_seconds",
+                "paxson_bound_bytes", "paxson_tunnel_queries", "paxson_one_transfer", "paxson_invalid_fqdn_queries",
+                "tunnel_active_seconds", "exfil_rate_bytes_per_s", "net_rate_bytes_per_s", "paxson_net_ratio",
+                "paxson_by_domain", "paxson_groups") if key in counts},
             "unique_domains": len(alldomains),
             "logfile": str(LOGFILE)
         },
@@ -760,6 +785,7 @@ def build_and_save_metadata(
         "run_info": get_run_info(),
         "run_status": {"status": status, "reason": status_reason},
         "wartime_end": wartime_end,
+        "paxson_bound": paxson_metadata,
     }
     save_results(str(results_file), results, metadata)
     get_report(cfg).record_config(
@@ -796,7 +822,7 @@ def get_run_info() -> dict:
         except ImportError:  # pragma: no cover
             _pkg_version = None
         libraries = {}
-        for package in ("tldextract", "fqdn", "PyYAML"):
+        for package in ("tldextract", "fqdn", "PyYAML", "pyppmd", "dnspython"):
             try:
                 libraries[package] = _pkg_version(package) if _pkg_version else ""
             except Exception:
@@ -1031,6 +1057,7 @@ KNOWN_CONFIG_KEYS = {
     'dnsexfiltrator': {'enabled': None, 'stop_on_transfer_complete': None, 'baseline': None,
                        'sweeps': None, 'profiles': None},
     'output': {'logdir': None},
+    'metrics': {'paxson': {'compressors': None}},
 }
 
 
@@ -1377,6 +1404,7 @@ def run_setup(cfg: dict):
         bool(cfg_safe_get(cfg, ['dnsexfiltrator', 'enabled'], False)))
     public_resolver = cfg_safe_get(cfg, ['global', 'public_resolver'], '1.1.1.1')
     subdomain_case = config_subdomain_case(cfg)  # validate before anything starts
+    config_paxson_compressors(cfg)
     global_allowlist_path = cfg_safe_get(cfg, ['allowlist', 'global_allowlist_path'])
     active_detectors_list = cfg_safe_get(cfg, ['detectors', 'active'], None)
     
@@ -1391,6 +1419,9 @@ def run_setup(cfg: dict):
     dnsexfil_configs = get_dnsexfiltrator_configs(cfg)
     # Only DNSExfiltrator domains are routed to the tunnel server (BIND configs).
     routed_domains = validate_dnsexfil_domains(dnsexfil_configs)
+    # Paxson bound: letter case must be decidable for every configuration (raises otherwise).
+    for c in dnsexfil_configs:
+        window_case(c.get('domains') or [], subdomain_case, "dnsexfiltrator", c.get('encoding'))
     # Every known tunnel domain: ground truth of the replay window, peacetime and
     # benign-only warnings, tunnel marking in the live metrics.
     tunneling_domains = replay_domains + [d for d in routed_domains if d not in replay_domains]
@@ -1784,6 +1815,7 @@ def run_wartime_phase(
                 active_detectors, window_log_generator, ground_truth, global_allowlist,
                 expansion_factor=float(cfg_safe_get(cfg, ['traffic', 'tunnel', 'expansion_factor'], 1) or 1),
                 subdomain_case=config_subdomain_case(cfg),
+                paxson=paxson_window_for(cfg, ground_truth, "replay" if tunnel_pcap else "other"),
             )
         finally:
             war_timer.cancel()
@@ -2352,6 +2384,8 @@ def run_wartime_phase(
                     transfer_event=transfer_complete_event if stop_on_transfer else None,
                     payload=exfil_payload_for(config),
                     subdomain_case=config_subdomain_case(cfg),
+                    paxson=paxson_window_for(cfg, config_tunneling_domains_set, "dnsexfiltrator",
+                                             config.get('encoding')),
                 )
             finally:
                 war_timer.cancel()

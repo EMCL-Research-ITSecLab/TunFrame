@@ -134,7 +134,7 @@ def _run_peacetime(detectors: list, log_generator, tunneling_domains: set, subdo
 
 def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_allowlist: set,
                 expansion_factor: float = 1.0, transfer_event: threading.Event = None,
-                payload=None, subdomain_case: str = DEFAULT_SUBDOMAIN_CASE) -> tuple:
+                payload=None, subdomain_case: str = DEFAULT_SUBDOMAIN_CASE, paxson=None) -> tuple:
     """Run one wartime window and evaluate all detectors on it.
 
     The domain universe used for TN and FPR contains only the registered
@@ -164,6 +164,15 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
             emulating where they observe DNS. Every event's ``dns.qname`` is
             rewritten before anything reads it; ground truth and payload
             accounting compare case-insensitively and are not affected.
+        paxson: ``PaxsonWindow`` (``detection/paxson_bound.py``) for the
+            window's tunnel domains, or ``None``. Every tunnel query is added
+            with the query name as captured (before the case rewrite), also
+            when its name is no valid FQDN and the detectors never see it.
+            ``counts`` then gets the window's Paxson statistics and every
+            result ``paxson_up_bytes`` (bound over the tunnel queries that
+            passed before the detector's alarm, summed over the tunnel
+            domains), ``paxson_up_bytes_by_domain`` and the window's
+            ``exfil_rate_bytes_per_s``.
 
     Returns:
         tuple: (results, logcount, tunnel_count, seen_tunnels, alldomains, counts).
@@ -222,6 +231,7 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
                     stop_reason = "transfer_complete"
                     break
                 continue
+            raw_qname = get_fqdn(logline)  # as captured, for the Paxson bound
             apply_subdomain_case_to_event(logline, subdomain_case)
             if get_fqdn(logline) is None:
                 continue
@@ -229,6 +239,11 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
             domain = get_registered_domain(logline)
         
             if not validate_fqdn(logline) or domain == "":
+                # The attacker receives such tunnel queries too, so the Paxson
+                # bound counts them although no detector sees them.
+                if paxson is not None and domain in tunneling_domains and not is_response(logline):
+                    paxson.invalid_fqdn_queries += 1
+                    paxson.add_event(logline, raw_qname, domain, _leak_mask(detectors, domain))
                 logger.debug(f"[!] Invalid FQDN detected: {get_fqdn(logline)}")
                 continue
 
@@ -270,6 +285,9 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
             for detector in detectors:
                 detector.process_line(logline, istunnel)
 
+            if paxson is not None and istunnel and not response:
+                paxson.add_event(logline, raw_qname, domain, _leak_mask(detectors, domain))
+
             # Net leakage per detector: data chunks that passed before its alarm
             # (same rule as traffic_volume_up_bytes: the alarming line is not counted).
             if chunk is not None and chunk[0] == "data":
@@ -305,6 +323,17 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
         counts["exfil_file_bytes"] = payload.announced_size
         counts["init_encoding"] = payload.announced_encoding
 
+    paxson_per_detector = None
+    if paxson is not None:
+        paxson_window, paxson_per_detector = paxson.finish(len(detectors))
+        counts.update(paxson_window)
+        counts["paxson_metadata"] = paxson.metadata()
+        net = counts.get("tunnel_net_up_bytes")
+        if payload is not None and net:
+            active = counts["tunnel_active_seconds"]
+            counts["net_rate_bytes_per_s"] = net / active if active > 0 else None
+            counts["paxson_net_ratio"] = counts["paxson_bound_bytes"] / net
+
     results = []
     for i, detector in enumerate(detectors):
         logger.debug(f"\n=== Evaluation of {type(detector).__name__} ===")
@@ -319,9 +348,24 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
             result["net_volume_method"] = "decoded"
         else:
             result["net_volume_method"] = "expansion_factor"
+        if paxson_per_detector is not None:
+            result.update(paxson_per_detector[i])
         results.append(result)
     
     return results, logcount, tunnel_count, seen_tunnels, alldomains, counts
+
+
+def _leak_mask(detectors: list, domain: str) -> int:
+    """Bit ``i`` set if a line of ``domain`` got past detector ``i`` (allowlisted or not flagged yet).
+
+    Same rule as ``traffic_volume_up_bytes``: the line that raises the alarm
+    is not counted, allowlisted tunnel traffic counts as leaked.
+    """
+    mask = 0
+    for i, detector in enumerate(detectors):
+        if domain in detector.allowlist or domain not in detector.alarms:
+            mask |= 1 << i
+    return mask
 
 
 def cfg_safe_get(cfg: dict, path: list[str], default: any = None) -> any:
