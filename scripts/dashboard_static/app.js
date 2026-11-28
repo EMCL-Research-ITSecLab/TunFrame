@@ -97,7 +97,8 @@ const axisFmt = m => m.axis || (m.max === 1 ? (v => v.toFixed(1)) : TF.fmtCompac
 // Resource series keep their color across runs: color follows the entity.
 const RESOURCE_ENTITIES = ["main.py", "resolver", "root-simulator", "tld-simulator", "dnscollector",
                            "pcap-replayer", "dnsexfiltrator-server", "dnsexfiltrator-client"];
-const ENDED_BY = {transfer_complete: "transfer complete", all_detected: "all detected", timer: "timer",
+const ENDED_BY = {transfer_complete: "transfer complete", replay_complete: "pcap replayed", replay_ended: "replay exited",
+                  client_exited: "client exited", all_detected: "all detected", timer: "timer",
                   log_ended: "log ended", interrupted: "interrupted", user_skip: "skipped from dashboard",
                   user_stop: "stopped from dashboard"};
 const STATUS_ICON = {completed: "✓", running: "●", skipped: "⊘", failed: "✕", interrupted: "■", pending: "○", "not-run": "–", done: "✓"};
@@ -251,36 +252,46 @@ async function loadLog() {
 }
 
 /* ---------- timing ---------- */
-// Maximum length of a window: the benign-only window has its own duration.
-const windowMax = (run, name) => name === BENIGN ? run.timing?.benign_only_duration || 0 : run.timing?.wartime_duration;
+// Maximum length of a window: the benign-only window has its own duration. Tunnel windows have
+// none (null) when they run until finished (timing.wartime_duration: until_finished).
+const windowMax = (run, name) => name === BENIGN ? run.timing?.benign_only_duration || 0 : (run.timing?.wartime_duration ?? null);
 function eta(run) {
-  const W = run.timing?.wartime_duration, P = run.timing?.peacetime_duration || 0;
-  if (run.status !== "running" || !W) return null;
+  const W = run.timing?.wartime_duration ?? null, P = run.timing?.peacetime_duration || 0;
+  if (run.status !== "running") return null;
   const done = new Set((run.configs || []).map(c => c.name));
   const current = run.current?.name;
   const pendingNames = (run.planned_configs || []).filter(n => !done.has(n) && n !== current);
   const t = now();
   const finished = (run.configs || []).filter(c => c.started && c.finished && c.name !== BENIGN)
     .map(c => (parseTime(c.finished) - parseTime(c.started)) / 1000);
-  const perConfig = finished.length ? finished.reduce((a, b) => a + b, 0) / finished.length : W + 15;
+  // Without a fixed window length the estimate needs at least one finished tunnel window, and
+  // there is no latest possible end.
+  const perConfig = finished.length ? finished.reduce((a, b) => a + b, 0) / finished.length : W != null ? W + 15 : null;
+  if (perConfig == null) return null;
+  const bounded = W != null;
   let upper = 0, estimate = 0;
   for (const n of pendingNames) {
-    upper += windowMax(run, n) + 15;
+    if (bounded) upper += windowMax(run, n) + 15;
     estimate += n === BENIGN ? windowMax(run, n) + 5 : perConfig;
   }
-  if (run.phase === "setup") { upper += P + W + 15; estimate += P + perConfig; }
+  if (run.phase === "setup") { upper += P + (W ?? 0) + 15; estimate += P + perConfig; }
   else if (run.phase === "peacetime") {
     const rest = Math.max(0, P - (t - parseTime(run.phase_started)) / 1000);
-    upper += rest + (current ? 0 : W + 15); estimate += rest + (current ? 0 : perConfig);
+    upper += rest + (current ? 0 : (W ?? 0) + 15); estimate += rest + (current ? 0 : perConfig);
   }
   if (current) {
     const windowStart = parseTime(run.current.window_started), configStart = parseTime(run.current.started);
-    const CW = windowMax(run, current), windowRest = windowStart ? Math.max(0, CW - (t - windowStart) / 1000) : CW;
-    upper += windowRest + 5;
-    estimate += current === BENIGN ? windowRest + 5 : Math.max(windowStart ? 0 : 5, perConfig - (t - configStart) / 1000);
-    estimate = Math.min(estimate, upper);
+    const CW = windowMax(run, current);
+    if (CW != null) {
+      const windowRest = windowStart ? Math.max(0, CW - (t - windowStart) / 1000) : CW;
+      upper += windowRest + 5;
+      estimate += current === BENIGN ? windowRest + 5 : Math.max(windowStart ? 0 : 5, perConfig - (t - configStart) / 1000);
+    } else {
+      estimate += Math.max(5, perConfig - (t - configStart) / 1000);
+    }
+    if (bounded) estimate = Math.min(estimate, upper);
   }
-  return {estimate: t + estimate * 1000, upper: t + upper * 1000};
+  return {estimate: t + estimate * 1000, upper: bounded ? t + upper * 1000 : null};
 }
 
 function renderTimes() {
@@ -293,7 +304,8 @@ function renderTimes() {
   const e = eta(run);
   if (e) {
     $("k-eta").textContent = TF.fmtClock(new Date(e.estimate));
-    $("k-eta-sub").textContent = `≈ ${TF.fmtDuration((e.estimate - now()) / 1000)} left · latest ${TF.fmtClock(new Date(e.upper))}`;
+    $("k-eta-sub").textContent = `≈ ${TF.fmtDuration((e.estimate - now()) / 1000)} left · `
+      + (e.upper != null ? `latest ${TF.fmtClock(new Date(e.upper))}` : "windows run until finished");
   } else {
     $("k-eta").textContent = run.finished ? TF.fmtClock(new Date(parseTime(run.finished))) : "–";
     $("k-eta-sub").textContent = run.finished ? "finished" : "";
@@ -304,8 +316,13 @@ function renderTimes() {
 function renderWindowMeter() {
   const run = state.run, fill = $("window-fill"), label = $("window-label");
   const W = run?.current ? windowMax(run, run.current.name) : null;
-  if (!fill || !run?.current?.window_started || !W) return;
+  if (!fill || !run?.current?.window_started) return;
   const elapsed = (now() - parseTime(run.current.window_started)) / 1000;
+  if (!W) {  // until finished: no maximum to fill up to
+    fill.style.width = "0%";
+    label.textContent = `window ${TF.fmtDuration(elapsed)} · runs until finished`;
+    return;
+  }
   fill.style.width = `${Math.min(100, 100 * elapsed / W)}%`;
   label.textContent = `window ${TF.fmtDuration(elapsed)} of max ${TF.fmtDuration(W)}`;
 }

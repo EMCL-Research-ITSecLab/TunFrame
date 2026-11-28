@@ -789,6 +789,56 @@ for _bad in ({'metrics': {'paxson': {'compressors': ['gzip']}}}, {'metrics': {'p
         main.config_paxson_compressors(_bad); _px_bad.append(False)
     except ValueError:
         _px_bad.append(True)
+# UF1: timing.wartime_duration until_finished (default): parsed, no timer, windows end with the
+# finish reason, and "all detected" no longer cuts such a window short.
+def _wd(value):
+    try:
+        return main.config_wartime_duration({'timing': {'wartime_duration': value}} if value != 'unset' else {})
+    except ValueError:
+        return 'error'
+_uf_parse = [_wd(v) for v in ('unset', 'until_finished', 'Until finished', 'until-finished', 5, '0.5', 0, -1, 'soon')]
+_uf_ev = threading.Event()
+_uf_timer = main.PhaseTimer(_uf_ev, None).start(); _uf_timer.cancel()
+def _uf_lines(finish_reason=None):
+    for i in range(3):
+        yield evt('x%d.tunnel.com' % i)
+    if finish_reason:
+        ev.finish_window(finish_reason)
+    while True:
+        yield None
+ev.wartime_stop_event.clear(); ev.clear_window_finish()
+_uf1 = ev.run_wartime([FlagTunnel()], _uf_lines('replay_complete'), {'tunnel.com'}, set(),
+                      transfer_event=ev.transfer_complete_event, stop_when_all_detected=False)[5]
+ev.wartime_stop_event.clear(); ev.clear_window_finish()
+_uf2 = ev.run_wartime([FlagTunnel()], _uf_lines('client_exited'), {'tunnel.com'}, set(),
+                      transfer_event=ev.transfer_complete_event)[5]
+ev.wartime_stop_event.clear(); ev.clear_window_finish()
+check("UF1 until_finished: parsed, no timer, finish reasons, no all-detected stop",
+      _uf_parse == [None, None, None, None, 300.0, 30.0, 'error', 'error', 'error'] and not _uf_ev.is_set()
+      and (_uf1['stop_reason'], _uf1['tunnel_queries']) == ('replay_complete', 3)
+      and (_uf2['stop_reason'], _uf2['tunnel_queries']) == ('all_detected', 1)
+      and ev.format_duration(None) == 'until finished',
+      "parse=%s until_finished=%s/%s default=%s/%s" % (_uf_parse, _uf1['stop_reason'], _uf1['tunnel_queries'],
+                                                      _uf2['stop_reason'], _uf2['tunnel_queries']))
+
+# UF2: ProcessEndWatcher: ends after the process was seen and is gone, or after the startup grace
+# when it is never seen; an unknown state (docker exec failed) never counts as exited.
+def _uf_watch(states, grace=0.15, wait=0.6):
+    seq, ended = list(states), []
+    orig = main.process_running
+    main.process_running = lambda c, p: seq.pop(0) if len(seq) > 1 else seq[0]
+    try:
+        w = main.ProcessEndWatcher("c", "p", lambda w: ended.append(time.monotonic()),
+                                   poll_interval=0.02, startup_grace=grace).start()
+        time.sleep(wait); w.cancel()
+    finally:
+        main.process_running = orig
+    return len(ended)
+_uf_w = (_uf_watch([True, True, False]), _uf_watch([False]), _uf_watch([None]), _uf_watch([True]),
+         _uf_watch([False], grace=5))
+check("UF2 process end watcher", _uf_w == (1, 1, 0, 0, 0),
+      "seen-then-gone / never seen past grace / unknown / still running / within grace -> ends=%s" % (_uf_w,))
+
 # TR1: several tunnel pcaps, one window each; the single-pcap form still gives one 'tunnel_replay' window.
 def _replays(tunnel):
     try:

@@ -21,8 +21,8 @@ All settings are in `config.yaml` in the project root (not versioned); [`example
 
 | Key | Type | Description | Default |
 | --- | --- | --- | --- |
-| `timing.wartime_duration` | number | Maximum length of each tunnel window (the tunnel replay window and every DNSExfiltrator configuration) | `60` |
-| `timing.peacetime_duration` | number | Length of peacetime, in which the detectors' allowlists are learned; `0` disables it | `wartime_duration / 3` |
+| `timing.wartime_duration` | number or `until_finished` | Length of each tunnel window (every tunnel replay and every DNSExfiltrator configuration). `until_finished`: no timer; a replay window ends once its whole pcap has been replayed, a DNSExfiltrator window once the entire file has been transferred (or the client has exited without it, so a failed transfer cannot hang the run). "All tunnels detected" does not end such a window early, so the whole tunnel is measured. A number of minutes: a replay window runs exactly that long, a DNSExfiltrator window at most that long (it ends earlier when the file has arrived, see `stop_on_transfer_complete`) | `until_finished` |
+| `timing.peacetime_duration` | number | Length of peacetime, in which the detectors' allowlists are learned; `0` disables it | `wartime_duration / 3`, or `20` with `until_finished` |
 | `timing.benign_only_duration` | number | Length of the benign-only window between peacetime and the tunnel windows (no tunnel traffic; measures the FPR without adversarial load); `0` disables it. Use the value of `timing.wartime_duration` for a window as long as each tunnel window | `0` |
 
 See [Run lifecycle](run-lifecycle.md) for what happens in each phase.
@@ -88,7 +88,7 @@ Each tunneling domain must be a registered domain (eTLD+1 per the ICANN section 
 | Key | Type | Description | Default |
 | --- | --- | --- | --- |
 | `dnsexfiltrator.enabled` | bool | DNSExfiltrator mode: generate live tunnel traffic, one window per configuration | `false` |
-| `dnsexfiltrator.stop_on_transfer_complete` | bool | End a window once the server reports the file as saved; `timing.wartime_duration` stays the upper bound | `true` |
+| `dnsexfiltrator.stop_on_transfer_complete` | bool | With `timing.wartime_duration` in minutes: end a window once the server reports the file as saved, the duration stays the upper bound. Always on with `until_finished` | `true` |
 | `dnsexfiltrator.baseline` | mapping | The configuration named `baseline`; the base of all sweeps and profiles | defaults below |
 | `dnsexfiltrator.sweeps` | list | One configuration per value of one parameter, see below | `[]` |
 | `dnsexfiltrator.profiles` | list | Named configurations that change several parameters at once | `[]` |
@@ -132,6 +132,7 @@ The configurations run in the order baseline, sweeps, profiles; the dashboard gr
 The run aborts before any container starts when
 
 - a renamed key is set: `timing.duration` (use `timing.wartime_duration`), `detector.names` (use `detectors.active`),
+- `timing.wartime_duration` is neither a positive number of minutes nor `until_finished`, or it is `until_finished` with no tunnel replay and no DNSExfiltrator (nothing could finish) or together with `dnsexfiltrator.stop_on_transfer_complete: false`,
 - `traffic.tunnel.replay` is set without `traffic.tunnel.tunneling_domains` (single `pcap`) or an entry of `traffic.tunnel.pcaps` lacks `pcap` or `tunneling_domains`, both forms are used at once, an entry has an unknown key, two replays get the same window name, or a tunneling domain is not a registered domain,
 - a DNSExfiltrator configuration has no domains or a domain that is not a registered domain,
 - a DNSExfiltrator block uses an unknown parameter, a sweep an unknown `parameter`, or a `domain_count` outside 1 to the size of its domain list,

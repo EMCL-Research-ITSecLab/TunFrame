@@ -14,7 +14,7 @@ The data comes from the run directory (see [Output](output.md)): `run.json` for 
 ### Views
 
 - **Warnings:** a banner above the key figures for run warnings such as a missing pcap; while `main.py` waits for the answer, it says to answer in the console.
-- **Key figures:** status and phase, running time, estimated end (from the average length of finished windows, plus the latest possible end), window `i / n`, DNSExfiltrator transfer progress, DNS queries per second and the tunnel share.
+- **Key figures:** status and phase, running time, estimated end (from the average length of finished windows, plus the latest possible end; with `until_finished` windows there is no latest end, and the estimate appears once a tunnel window has finished), window `i / n`, DNSExfiltrator transfer progress, DNS queries per second and the tunnel share.
 - **Current configuration:** the running window with its parameters and progress; all windows (status, how each ended, tunnel queries, net volume, Paxson bound and exfiltration rate, F1 per detector; FPR for the benign-only window) in an expandable list.
 - **DNS traffic:** queries per second over the run, with window boundaries, in two panels on the same time axis: all queries, and tunnel queries on their own scale (with their share of all queries), so changes in the small tunnel rate stay visible.
 - **CPU and memory:** per container and of `main.py`. A container appears once it runs; the DNSExfiltrator containers only exist from the first DNSExfiltrator configuration on.

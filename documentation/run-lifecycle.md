@@ -62,14 +62,17 @@ A window ends at the first of:
 
 | Reason | When |
 | --- | --- |
-| `timer` | `timing.wartime_duration` (or `timing.benign_only_duration`) has passed |
-| `all_detected` | every detector has flagged every tunneling domain of the window |
-| `transfer_complete` | DNSExfiltrator mode with `dnsexfiltrator.stop_on_transfer_complete`: the server printed `File saved successfully`. TunFrame waits two seconds for the collector, then lets the detectors catch up with the log as it was at that moment, so every query of the transfer is evaluated |
+| `timer` | `timing.wartime_duration` in minutes (or `timing.benign_only_duration`) has passed |
+| `all_detected` | every detector has flagged every tunneling domain of the window (not with `timing.wartime_duration: until_finished`, which measures the whole tunnel) |
+| `transfer_complete` | DNSExfiltrator mode (with `until_finished`, or with `dnsexfiltrator.stop_on_transfer_complete`): the server printed `File saved successfully`. TunFrame waits two seconds for the collector, then lets the detectors catch up with the log as it was at that moment, so every query of the transfer is evaluated |
+| `client_exited` | `until_finished`, DNSExfiltrator: the client exited (e.g. retries exhausted) and the server did not report the file as saved within six seconds; the transfer is incomplete |
+| `replay_complete` | `until_finished`, tunnel replay: `tcpreplay` has replayed the whole pcap; TunFrame waits two seconds and lets the detectors catch up with the log, as for `transfer_complete` |
+| `replay_ended` | `until_finished`, tunnel replay: `tcpreplay` exited without its final statistics (e.g. an unreadable pcap); the warning in the run log shows its output |
 | `log_ended` | the collector log reader stopped |
 | `user_skip`, `user_stop` | *Skip configuration* or *Stop run* in the dashboard |
 | `interrupted` | Ctrl+C, or `SIGTERM`/`SIGHUP` (e.g. `kill`, closing the terminal); containers are stopped and the run is saved as for Ctrl+C |
 
-Windows ended by `transfer_complete` differ in length; TN and FPR always refer to the window they were measured in. The results record how each window ended (`metadata.wartime_end`).
+Windows ended by `transfer_complete`, `replay_complete` or `client_exited` differ in length; TN and FPR always refer to the window they were measured in. The results record how each window ended (`metadata.wartime_end`).
 
 ## 5. Evaluation
 

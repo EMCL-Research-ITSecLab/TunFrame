@@ -198,7 +198,8 @@ def _run_peacetime(detectors: list, log_generator, tunneling_domains: set, subdo
 
 def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_allowlist: set,
                 expansion_factor: float = 1.0, transfer_event: threading.Event = None,
-                payload=None, subdomain_case: str = DEFAULT_SUBDOMAIN_CASE, paxson=None) -> tuple:
+                payload=None, subdomain_case: str = DEFAULT_SUBDOMAIN_CASE, paxson=None,
+                stop_when_all_detected: bool = True) -> tuple:
     """Run one wartime window and evaluate all detectors on it.
 
     The domain universe used for TN and FPR contains only the registered
@@ -212,10 +213,13 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
         global_allowlist: Global allowlist (reported per detector).
         expansion_factor: Encoding expansion factor of the tunnel traffic in
             this window, used to estimate the real uplink data volume.
-        transfer_event: Set when the exfiltrated file has arrived. The window
-            then keeps reading until it has caught up with the log as it was at
-            that moment (or the log is idle), and ends with stop reason
-            ``transfer_complete``. ``None`` disables this.
+        transfer_event: Set when the window's tunnel has finished (the
+            exfiltrated file has arrived, the tunnel pcap has been replayed,
+            the client has exited; see ``finish_window()``). The window then
+            keeps reading until it has caught up with the log as it was at
+            that moment (or the log is idle), and ends with the reason given
+            to ``finish_window()`` (``transfer_complete`` if the event was set
+            directly). ``None`` disables this.
         payload: ``DNSExfilPayload`` of the configuration (DNSExfiltrator mode).
             Tunnel queries are then split into init, data and dilution queries,
             and every result gets ``net_up_bytes``: the file bytes of the unique
@@ -245,6 +249,9 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
         this window. ``counts`` splits lines into ``total_queries``,
         ``total_responses``, ``tunnel_queries`` and ``tunnel_responses``, plus
         the dropped malformed lines (``DroppedNames.as_counts()``),
+        ``stop_when_all_detected``: end the window once every detector has
+        flagged every tunneling domain (``all_detected``). ``False`` for
+        windows that run until their tunnel has finished.
         ``interrupted`` (True if Ctrl+C ended the window early) and
         ``stop_reason``: ``transfer_complete``, ``all_detected``, ``timer``,
         ``log_ended``, ``interrupted``, or a reason passed to
@@ -281,7 +288,7 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
                     drain_target = log_end_offset(path) if path else 0
                     logger.info("[+] Transfer complete - finishing the window after catching up with the log")
                 if getattr(log_generator, "offset", drain_target) >= drain_target:
-                    stop_reason = "transfer_complete"
+                    stop_reason = _finish["reason"] or "transfer_complete"
                     break
             try:
                 logline = next(log_generator)
@@ -294,7 +301,7 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
             # Idle after the transfer finished means the log has been caught up.
             if logline is None:
                 if drain_target is not None:
-                    stop_reason = "transfer_complete"
+                    stop_reason = _finish["reason"] or "transfer_complete"
                     break
                 continue
             raw_qname = get_fqdn(logline)  # as captured, for the Paxson bound
@@ -367,7 +374,7 @@ def run_wartime(detectors: list, log_generator, tunneling_domains: set, global_a
                     done = False
                     break
 
-            if done:
+            if done and stop_when_all_detected:
                 logger.info("[+] All tunneling domains detected. Stopping Wartime...")
                 stop_reason = "all_detected"
                 wartime_stop_event.set()
@@ -450,11 +457,14 @@ def format_duration(seconds: float) -> str:
     duration reaches an hour.
 
     Args:
-        seconds: Duration in seconds (int or float).
+        seconds: Duration in seconds (int or float), or ``None`` for a window
+            that runs until its tunnel has finished.
 
     Returns:
-        str: For example ``'1h20m'``, ``'5m30s'`` or ``'0s'``.
+        str: For example ``'1h20m'``, ``'5m30s'``, ``'0s'`` or ``'until finished'``.
     """
+    if seconds is None:
+        return "until finished"
     seconds = int(round(seconds or 0))
     hours = seconds // 3600
     minutes = (seconds % 3600) // 60
@@ -476,6 +486,25 @@ wartime_stop_event = threading.Event()
 transfer_complete_event = threading.Event()
 # Reason for a stop requested from outside the timer (dashboard controls).
 _external_stop = {"reason": None}
+# Why the window's tunnel finished (set together with transfer_complete_event, see finish_window()).
+_finish = {"reason": None}
+
+
+def finish_window(reason: str) -> None:
+    """Signal that the window's tunnel has finished, e.g. ``replay_complete`` or ``client_exited``.
+
+    The first reason wins; ``run_wartime()`` then drains the log and ends the
+    window with it.
+    """
+    if not transfer_complete_event.is_set():
+        _finish["reason"] = reason
+        transfer_complete_event.set()
+
+
+def clear_window_finish() -> None:
+    """Reset the finish signal before a window starts."""
+    _finish["reason"] = None
+    transfer_complete_event.clear()
 
 
 def reset_wartime_stop() -> None:

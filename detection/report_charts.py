@@ -441,7 +441,9 @@ _THEME_JS = """
 })();
 """
 
-ENDED_BY = {"transfer_complete": "transfer complete", "all_detected": "all detected", "timer": "timer",
+ENDED_BY = {"transfer_complete": "transfer complete", "replay_complete": "pcap replayed",
+            "replay_ended": "replay exited", "client_exited": "client exited",
+            "all_detected": "all detected", "timer": "timer",
             "log_ended": "log ended", "interrupted": "interrupted", "user_skip": "skipped from dashboard",
             "user_stop": "stopped from dashboard"}
 

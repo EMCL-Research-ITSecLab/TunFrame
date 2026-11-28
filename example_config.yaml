@@ -9,7 +9,7 @@ detectors:
   active: ["MarkAll"]          # detector directory names; omit to load all
 
 timing:
-  wartime_duration: 60         # per configuration in DNSExfiltrator mode
+  wartime_duration: until_finished   # or minutes; until_finished: replays until the pcap is replayed, DNSExfiltrator until the file has arrived
   peacetime_duration: 20       # 0 disables peacetime
   benign_only_duration: 0      # benign-only window after peacetime (FPR without tunnel traffic); 0 disables it
 
