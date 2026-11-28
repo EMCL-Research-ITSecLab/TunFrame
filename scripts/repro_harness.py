@@ -749,16 +749,13 @@ check("V4 sweep keys validated, unknown config keys reported",
       _v4 == (True, True, False) and _v4_unknown == ['timing.wartime_duraton', 'traffc'],
       "typo/empty/valid sweep rejected=%s unknown=%s" % (_v4, _v4_unknown))
 
-# V5: tunnel_server_ip must lie in server-network and, with DNSExfiltrator, be the server container.
-def _ip_rejected(value, dnsexfil):
-    try:
-        main.validate_tunnel_server_ip(value, dnsexfil); return False
-    except ValueError:
-        return True
-_v5 = (_ip_rejected('192.168.4.4', True), _ip_rejected('192.168.5.5', False), _ip_rejected('192.168.5.5', True),
-       _ip_rejected('10.0.0.1', False), _ip_rejected('nope', False))
-check("V5 tunnel_server_ip validated", _v5 == (False, False, True, True, True),
-      "4.4+dnsexfil / 5.5 / 5.5+dnsexfil / 10.0.0.1 / nope rejected=%s" % (_v5,))
+# V5: tunnel_server_ip is gone: an old config that sets it gets a warning, not an error, and the
+# DNSExfiltrator domains always go to the server container.
+_v5_unknown = main.unknown_config_keys({'traffic': {'tunnel': {'tunnel_server_ip': '192.168.4.4'}}})
+check("V5 tunnel_server_ip no longer needed",
+      ('traffic', 'tunnel', 'tunnel_server_ip') in main.IGNORED_CONFIG_KEYS and _v5_unknown == []
+      and not hasattr(main, 'validate_tunnel_server_ip') and main.DNSEXFIL_SERVER_IP == '192.168.4.4',
+      "ignored=%s unknown=%s" % (('traffic', 'tunnel', 'tunnel_server_ip') in main.IGNORED_CONFIG_KEYS, _v5_unknown))
 
 # P1: Paxson bound wired into run_wartime. The raw (case-preserved) name is measured, a query with an
 # invalid FQDN is dropped (and recorded with its domain), the alarming line and later lines do not count
@@ -813,6 +810,25 @@ ev.wartime_stop_event.clear(); ev.clear_window_finish()
 _uf2 = ev.run_wartime([FlagTunnel()], _uf_lines('client_exited'), {'tunnel.com'}, set(),
                       transfer_event=ev.transfer_complete_event)[5]
 ev.wartime_stop_event.clear(); ev.clear_window_finish()
+_uf_split = (main.config_window_duration({'timing': {'wartime_duration': 2}}, 'replay'),
+             main.config_window_duration({'timing': {'wartime_duration': 2, 'dnsexfiltrator_duration': 'until_finished'}}, 'dnsexfiltrator'),
+             main.config_window_duration({'timing': {'replay_duration': 3}}, 'replay'),
+             main.config_window_duration({'timing': {'replay_duration': 3}}, 'dnsexfiltrator'),
+             main.unknown_config_keys({'timing': {'replay_duration': 1, 'dnsexfiltrator_duration': 1}}))
+def _pd(v, **kw):
+    try:
+        return main.parse_duration(v, 'k', **kw)
+    except ValueError:
+        return 'error'
+_pd_ok = [_pd(v) for v in ('5h', '20m', '90s', '1h30m', '1.5h', '2 hours 15 min', '20', 0.5)]
+_pd_bad = [_pd(v) for v in ('5x', '', '5h foo', '-5m', 'until_finished', 0, True)]
+check("TD1 durations as 20m / 5h / 1h30m",
+      _pd_ok == [18000.0, 1200.0, 90.0, 5400.0, 5400.0, 8100.0, 1200.0, 30.0] and _pd_bad == ['error'] * 7
+      and _pd('until finished', allow_until_finished=True) is None and _pd(0, allow_zero=True) == 0.0
+      and main.benign_window_duration({'timing': {'benign_only_duration': '30m'}}) == 1800.0,
+      "ok=%s bad=%s" % (_pd_ok, _pd_bad))
+check("UF0 replay and DNSExfiltrator window durations split, default wartime_duration",
+      _uf_split == (120.0, None, 180.0, None, []), "replay/dnsexfil durations: %s" % (_uf_split,))
 check("UF1 until_finished: parsed, no timer, finish reasons, no all-detected stop",
       _uf_parse == [None, None, None, None, 300.0, 30.0, 'error', 'error', 'error'] and not _uf_ev.is_set()
       and (_uf1['stop_reason'], _uf1['tunnel_queries']) == ('replay_complete', 3)

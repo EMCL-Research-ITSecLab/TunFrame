@@ -90,7 +90,7 @@ Pre-recorded tunnel traffic needs no integration: replay it in a tunnel replay w
 A live tool needs:
 
 1. separate client and server images,
-2. both containers in `docker/docker-compose.yml`, the client on `client-network` (querying the resolver at `172.16.0.2`), the server on `server-network` at `traffic.tunnel.tunnel_server_ip` (within `192.168.0.0/16`),
+2. both containers in `docker/docker-compose.yml`, the client on `client-network` (querying the resolver at `172.16.0.2`), the server on `server-network` (`192.168.0.0/16`); the simulated TLD forwards the routed domains to `DNSEXFIL_SERVER_IP` in `main.py` (`192.168.4.4`), so a second live tool needs its own address there,
 3. integration in `main.py` like DNSExfiltrator: its domains passed to `generate_all_configs` so they are routed to the server, a window per run of the tool with the tool's domains as ground truth, and starting and stopping the tool per window.
 
 `traffic.tunnel.tunneling_domains` does not route anything; it only declares the domains of a replayed pcap.

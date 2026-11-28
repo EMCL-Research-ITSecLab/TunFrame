@@ -1,6 +1,6 @@
 # Configuration
 
-All settings are in `config.yaml` in the project root (not versioned); [`example_config.yaml`](../example_config.yaml) is a complete template. Durations are in **minutes**. Relative paths are resolved against the directory of `config.yaml`, except `traffic.pcap_path`, which is relative to the project root.
+All settings are in `config.yaml` in the project root (not versioned); [`example_config.yaml`](../example_config.yaml) is a complete template. Durations (the `timing` keys) are written as `20m`, `5h`, `90s`, `1h30m`, `1.5h` or `2 hours 15 min` (units h/hr/hours, m/min/minutes, s/sec/seconds, combinable); a plain number means minutes. Relative paths are resolved against the directory of `config.yaml`, except `traffic.pcap_path`, which is relative to the project root.
 
 ## Global
 
@@ -21,9 +21,11 @@ All settings are in `config.yaml` in the project root (not versioned); [`example
 
 | Key | Type | Description | Default |
 | --- | --- | --- | --- |
-| `timing.wartime_duration` | number or `until_finished` | Length of each tunnel window (every tunnel replay and every DNSExfiltrator configuration). `until_finished`: no timer; a replay window ends once its whole pcap has been replayed, a DNSExfiltrator window once the entire file has been transferred (or the client has exited without it, so a failed transfer cannot hang the run). "All tunnels detected" does not end such a window early, so the whole tunnel is measured. A number of minutes: a replay window runs exactly that long, a DNSExfiltrator window at most that long (it ends earlier when the file has arrived, see `stop_on_transfer_complete`) | `until_finished` |
-| `timing.peacetime_duration` | number | Length of peacetime, in which the detectors' allowlists are learned; `0` disables it | `wartime_duration / 3`, or `20` with `until_finished` |
-| `timing.benign_only_duration` | number | Length of the benign-only window between peacetime and the tunnel windows (no tunnel traffic; measures the FPR without adversarial load); `0` disables it. Use the value of `timing.wartime_duration` for a window as long as each tunnel window | `0` |
+| `timing.replay_duration` | duration or `until_finished` | Length of each tunnel replay window. `until_finished`: the window ends once its whole pcap has been replayed. A duration: the window runs exactly that long | `timing.wartime_duration` |
+| `timing.dnsexfiltrator_duration` | duration or `until_finished` | Length of each DNSExfiltrator window. `until_finished`: no timer; the window ends once the entire file has been transferred, or when the client has exited without it, so a failed transfer cannot hang the run. A duration: the window runs at most that long (it ends earlier when the file has arrived, see `stop_on_transfer_complete`) | `timing.wartime_duration` |
+| `timing.wartime_duration` | duration or `until_finished` | Default of `replay_duration` and `dnsexfiltrator_duration`, and the length of the single `wartime` window of a run without tunnel replay and DNSExfiltrator (a tool started by hand; that one needs a duration). With `until_finished`, "all tunnels detected" does not end a window early, so the whole tunnel is measured | `until_finished` |
+| `timing.peacetime_duration` | duration | Length of peacetime, in which the detectors' allowlists are learned; `0` disables it | `wartime_duration / 3`, or `20m` with `until_finished` |
+| `timing.benign_only_duration` | duration | Length of the benign-only window between peacetime and the tunnel windows (no tunnel traffic; measures the FPR without adversarial load); `0` disables it. Use the length of a tunnel window for a window as long as each tunnel window | `0` |
 
 See [Run lifecycle](run-lifecycle.md) for what happens in each phase.
 
@@ -55,7 +57,6 @@ Lines of allowlisted domains never reach a detector. Do not allowlist a tunnelin
 | `traffic.tunnel.pcap` | string | File name of a single tunnel pcap; its window is named `tunnel_replay` | — |
 | `traffic.tunnel.pps` | int | Replay rate in packets per second (default for every entry of `pcaps`) | original timing |
 | `traffic.tunnel.tunneling_domains` | list of strings | The tunnel domains contained in the single `pcap`: the ground truth of its window. Required with `replay` and `pcap`, ignored without `replay` (a log line says so). Never used for the resolver configuration | `[]` |
-| `traffic.tunnel.tunnel_server_ip` | IP | Address the simulated TLD forwards the routed domains to; must lie in `192.168.0.0/16` (`server-network`), and with DNSExfiltrator it must be `192.168.4.4`, the server container's address (checked at setup) | `192.168.4.4` |
 | `traffic.tunnel.expansion_factor` | number | Ratio of encoded query characters to payload bytes of the replayed tunnel, used to estimate its net volume (tunnel replay windows only; default for every entry of `pcaps`) | `1` |
 
 Entries of `traffic.tunnel.pcaps`:
@@ -88,7 +89,7 @@ Each tunneling domain must be a registered domain (eTLD+1 per the ICANN section 
 | Key | Type | Description | Default |
 | --- | --- | --- | --- |
 | `dnsexfiltrator.enabled` | bool | DNSExfiltrator mode: generate live tunnel traffic, one window per configuration | `false` |
-| `dnsexfiltrator.stop_on_transfer_complete` | bool | With `timing.wartime_duration` in minutes: end a window once the server reports the file as saved, the duration stays the upper bound. Always on with `until_finished` | `true` |
+| `dnsexfiltrator.stop_on_transfer_complete` | bool | With `timing.dnsexfiltrator_duration` as a duration: end a window once the server reports the file as saved, the duration stays the upper bound. Always on with `until_finished` | `true` |
 | `dnsexfiltrator.baseline` | mapping | The configuration named `baseline`; the base of all sweeps and profiles | defaults below |
 | `dnsexfiltrator.sweeps` | list | One configuration per value of one parameter, see below | `[]` |
 | `dnsexfiltrator.profiles` | list | Named configurations that change several parameters at once | `[]` |
@@ -132,19 +133,18 @@ The configurations run in the order baseline, sweeps, profiles; the dashboard gr
 The run aborts before any container starts when
 
 - a renamed key is set: `timing.duration` (use `timing.wartime_duration`), `detector.names` (use `detectors.active`),
-- `timing.wartime_duration` is neither a positive number of minutes nor `until_finished`, or it is `until_finished` with no tunnel replay and no DNSExfiltrator (nothing could finish) or together with `dnsexfiltrator.stop_on_transfer_complete: false`,
+- a `timing` value is not a duration (or, for the window lengths, `until_finished`), a window length is 0 or negative, `timing.wartime_duration` is `until_finished` with no tunnel replay and no DNSExfiltrator (nothing could finish), or `timing.dnsexfiltrator_duration` is `until_finished` together with `dnsexfiltrator.stop_on_transfer_complete: false`,
 - `traffic.tunnel.replay` is set without `traffic.tunnel.tunneling_domains` (single `pcap`) or an entry of `traffic.tunnel.pcaps` lacks `pcap` or `tunneling_domains`, both forms are used at once, an entry has an unknown key, two replays get the same window name, or a tunneling domain is not a registered domain,
 - a DNSExfiltrator configuration has no domains or a domain that is not a registered domain,
 - a DNSExfiltrator block uses an unknown parameter, a sweep an unknown `parameter`, or a `domain_count` outside 1 to the size of its domain list,
 - a sweep has a key other than `name`, `parameter`, `values` and `domains`, or no non-empty `values` list,
 - two DNSExfiltrator configurations get the same name (e.g. a profile named `baseline`, or two sweeps that produce the same `<name>_<parameter>_<value>`),
-- `timing.benign_only_duration` is negative, or a DNSExfiltrator configuration is named `benign_only` (with a benign-only window) or `tunnel_replay` (with a tunnel replay),
-- `traffic.tunnel.tunnel_server_ip` is not an address in `192.168.0.0/16`, or not `192.168.4.4` with DNSExfiltrator,
+- a DNSExfiltrator configuration is named `benign_only` (with a benign-only window) or `tunnel_replay` (with a tunnel replay),
 - a detector listed in `detectors.active` is missing or fails to load,
 - the global allowlist file does not exist,
 - `metrics.paxson.compressors` is empty or names an unknown compressor, or the letter case of a DNSExfiltrator configuration cannot be decided for the Paxson bound (unknown encoding).
 
-The keys `traffic.wildcard` (wildcard pcaps are no longer supported; merge such traffic into the benign pcap), `traffic.tunnel.docker`, `traffic.tunnel.toolname` and `allowlist.local_allowlist_dir` are ignored with a warning. Any other key that TunFrame does not read (usually a typo such as `timing.wartime_duraton`) is ignored with a warning too, so check the start of the console log.
+The keys `traffic.tunnel.tunnel_server_ip` (no longer needed: the DNSExfiltrator domains always go to the server container, `192.168.4.4`), `traffic.wildcard` (wildcard pcaps are no longer supported; merge such traffic into the benign pcap), `traffic.tunnel.docker`, `traffic.tunnel.toolname` and `allowlist.local_allowlist_dir` are ignored with a warning. Any other key that TunFrame does not read (usually a typo such as `timing.wartime_duraton`) is ignored with a warning too, so check the start of the console log.
 
 ## Examples
 
@@ -152,7 +152,7 @@ The keys `traffic.wildcard` (wildcard pcaps are no longer supported; merge such 
 
 ```yaml
 timing:
-  wartime_duration: 120
+  replay_duration: until_finished   # until the pcap has been replayed
   peacetime_duration: 0
 
 allowlist:
@@ -172,9 +172,10 @@ Start from `example_config.yaml` (DNSExfiltrator and benign traffic enabled) and
 
 ```yaml
 timing:
-  wartime_duration: 30         # per tunnel window
-  peacetime_duration: 20
-  benign_only_duration: 30     # as long as one tunnel window
+  replay_duration: until_finished
+  dnsexfiltrator_duration: 30m   # at most 30 minutes per configuration
+  peacetime_duration: 20m
+  benign_only_duration: 30m
 
 traffic:
   tunnel:
@@ -189,8 +190,8 @@ Measures the false positive rate without adversarial load only; the run ends aft
 
 ```yaml
 timing:
-  peacetime_duration: 20
-  benign_only_duration: 60
+  peacetime_duration: 20m
+  benign_only_duration: 1h
 
 allowlist:
   global_allowlist_path: "./allowlists/tranco.txt"

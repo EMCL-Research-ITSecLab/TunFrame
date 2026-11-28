@@ -62,8 +62,8 @@ A window ends at the first of:
 
 | Reason | When |
 | --- | --- |
-| `timer` | `timing.wartime_duration` in minutes (or `timing.benign_only_duration`) has passed |
-| `all_detected` | every detector has flagged every tunneling domain of the window (not with `timing.wartime_duration: until_finished`, which measures the whole tunnel) |
+| `timer` | the window's duration has passed (`timing.replay_duration`, `timing.dnsexfiltrator_duration`, `timing.wartime_duration` or `timing.benign_only_duration`) |
+| `all_detected` | every detector has flagged every tunneling domain of the window (not in a window that runs `until_finished`, which measures the whole tunnel) |
 | `transfer_complete` | DNSExfiltrator mode (with `until_finished`, or with `dnsexfiltrator.stop_on_transfer_complete`): the server printed `File saved successfully`. TunFrame waits two seconds for the collector, then lets the detectors catch up with the log as it was at that moment, so every query of the transfer is evaluated |
 | `client_exited` | `until_finished`, DNSExfiltrator: the client exited (e.g. retries exhausted) and the server did not report the file as saved within six seconds; the transfer is incomplete |
 | `replay_complete` | `until_finished`, tunnel replay: `tcpreplay` has replayed the whole pcap; TunFrame waits two seconds and lets the detectors catch up with the log, as for `transfer_complete` |

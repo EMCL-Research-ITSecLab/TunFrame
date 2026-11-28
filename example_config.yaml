@@ -9,9 +9,12 @@ detectors:
   active: ["MarkAll"]          # detector directory names; omit to load all
 
 timing:
-  wartime_duration: until_finished   # or minutes; until_finished: replays until the pcap is replayed, DNSExfiltrator until the file has arrived
-  peacetime_duration: 20       # 0 disables peacetime
-  benign_only_duration: 0      # benign-only window after peacetime (FPR without tunnel traffic); 0 disables it
+  # Durations: 20m, 5h, 90s, 1h30m, 1.5h ... (a plain number means minutes).
+  # Window lengths can also be until_finished. timing.wartime_duration sets both at once.
+  replay_duration: until_finished          # until the pcap has been replayed (or a duration)
+  dnsexfiltrator_duration: until_finished  # until the file has arrived (or a duration: upper bound)
+  peacetime_duration: 20m       # 0 disables peacetime
+  benign_only_duration: 0       # benign-only window after peacetime (FPR without tunnel traffic); 0 disables it
 
 allowlist:
   global_allowlist_path: ""    # e.g. "./allowlists/tranco.csv"
@@ -35,7 +38,6 @@ traffic:
     #     tunneling_domains: ["example.com"]
     #     name: "dnscat2"         # window name (default tunnel_replay_<file stem>)
     #     pps: 100                # optional, default traffic.tunnel.pps
-    tunnel_server_ip: 192.168.4.4   # must be in 192.168.0.0/16
     expansion_factor: 1.6      # tunnel replay window only
 
 dnsexfiltrator:

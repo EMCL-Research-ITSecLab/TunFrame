@@ -25,7 +25,7 @@ Networks: `client-network` `172.16.0.0/16`, `server-network` `192.168.0.0/16`, `
 The BIND configurations are generated at every run start by [`config/dns_config_generator.py`](../config/dns_config_generator.py) from the templates in [`config/templates/`](../config/templates/). For every **routed domain** it writes a forward zone:
 
 ```text
-resolver ──► root-simulator ──► tld-simulator ──► tunnel server (traffic.tunnel.tunnel_server_ip)
+resolver ──► root-simulator ──► tld-simulator ──► dnsexfiltrator-server (192.168.4.4)
 ```
 
 The routed domains are the `domains` of all DNSExfiltrator configurations. `traffic.tunnel.tunneling_domains` is not routed: it only declares the tunnel domains inside a replayed pcap (see [Configuration](configuration.md#tunnel-traffic)). Replayed traffic never reaches BIND at all, see below. The routed domains are also exempt from DNSSEC validation (`validate-except`). Every other name is forwarded by the resolver to the public resolver, so benign traffic resolves normally.

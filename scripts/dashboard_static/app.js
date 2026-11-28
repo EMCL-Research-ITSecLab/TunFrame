@@ -252,11 +252,22 @@ async function loadLog() {
 }
 
 /* ---------- timing ---------- */
-// Maximum length of a window: the benign-only window has its own duration. Tunnel windows have
-// none (null) when they run until finished (timing.wartime_duration: until_finished).
-const windowMax = (run, name) => name === BENIGN ? run.timing?.benign_only_duration || 0 : (run.timing?.wartime_duration ?? null);
+// Maximum length of a window: the benign-only window has its own duration, replay and DNSExfiltrator
+// windows theirs (timing.replay_duration / dnsexfiltrator_duration, falling back to wartime_duration
+// for older runs). null: the window runs until finished.
+function windowMax(run, name) {
+  const t = run.timing || {};
+  if (name === BENIGN) return t.benign_only_duration || 0;
+  if (name === "wartime") return t.wartime_duration ?? null;
+  const kind = (run.config_groups || []).find(g => g.name === name)?.kind;
+  const key = kind === "replay" ? "replay_duration" : "dnsexfiltrator_duration";
+  return key in t ? t[key] : (t.wartime_duration ?? null);
+}
 function eta(run) {
-  const W = run.timing?.wartime_duration ?? null, P = run.timing?.peacetime_duration || 0;
+  // W: length of the first tunnel window (for the phases before any window).
+  const firstTunnel = (run.planned_configs || []).find(n => n !== BENIGN);
+  const W = firstTunnel ? windowMax(run, firstTunnel) : (run.timing?.wartime_duration ?? null);
+  const P = run.timing?.peacetime_duration || 0;
   if (run.status !== "running") return null;
   const done = new Set((run.configs || []).map(c => c.name));
   const current = run.current?.name;
@@ -268,7 +279,7 @@ function eta(run) {
   // there is no latest possible end.
   const perConfig = finished.length ? finished.reduce((a, b) => a + b, 0) / finished.length : W != null ? W + 15 : null;
   if (perConfig == null) return null;
-  const bounded = W != null;
+  const bounded = (run.planned_configs || []).every(n => windowMax(run, n) != null);
   let upper = 0, estimate = 0;
   for (const n of pendingNames) {
     if (bounded) upper += windowMax(run, n) + 15;

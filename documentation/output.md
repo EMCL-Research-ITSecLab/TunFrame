@@ -33,7 +33,7 @@ Replaced atomically, so the dashboard can read it while the run is going. Main f
 | `configs` | One entry per finished window: status, reason, file, start and end, `dataset_statistics` (without the detail lists `paxson_groups` and `dropped_names`, which stay in the window file; `paxson_group_count` and `dropped_domains` give their size), `wartime_end`, and a per-detector summary (main metrics, `fp_domains_per_hour`, `allowlist_size`, `total_alarms`, up to ten falsely flagged domains) |
 | `current` | The running window: name, index, parameters, log offsets |
 | `warnings` | Warnings shown above the run in the dashboard (e.g. a missing pcap), each with `time` and `text` |
-| `timing` | `wartime_duration` (`null` with `until_finished`), `peacetime_duration`, `benign_only_duration` in seconds |
+| `timing` | `replay_duration`, `dnsexfiltrator_duration`, `wartime_duration` (each `null` with `until_finished`), `peacetime_duration`, `benign_only_duration`, in seconds |
 | `run_info`, `complete_config` | As in the window files |
 
 ## Window files
