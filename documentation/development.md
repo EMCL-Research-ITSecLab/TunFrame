@@ -31,27 +31,37 @@ TunFrame/
 │   ├── dns-collector/             # Collector config; logs/ holds dnslogs.json
 │   └── pcap-replayer/             # tcpreplay image
 ├── documentation/                 # This documentation
-├── tests/                         # Unit tests (Paxson bound)
+├── tests/                         # pytest suite (no Docker needed)
 └── scripts/
     ├── dashboard.py               # Live dashboard (http://127.0.0.1:8050)
     ├── dashboard_static/          # Dashboard page, styles and charts
-    ├── repro_harness.py           # Offline checks of the harness (no Docker)
     └── validate_paxson_bound.py   # Paxson bound vs. known payload of DNSExfiltrator windows
 ```
 
-## Offline checks
+## Tests
 
 ```bash
-python3 scripts/repro_harness.py
+pip install -r requirements-dev.txt
+python3 -m pytest tests
 ```
 
-Runs about seventy checks against the controller, the detector base class, the metrics, the run directory, the report, the monitoring and the dashboard server without Docker. Each prints `PASS` or `FAIL` with the values it saw; the script exits non-zero if any check fails. Run it after every change to `main.py`, `detection/` or `scripts/`.
+The suite runs without Docker. Run it after every change to `main.py`, `detection/` or `scripts/`.
 
-Unit tests of the Paxson bound (reversibility of every stream, separator, codepoints, letter case, sanity, overflow, per-detector values and rate):
+| Module | Covers |
+| --- | --- |
+| `test_detector_base.py` | Confusion counts, leakage volumes, allowlist, `reset()`, feature helpers |
+| `test_wartime_evaluation.py` | Peacetime and wartime evaluation, stop reasons, malformed names, subdomain case |
+| `test_log_reader.py` | Collector log reader, timer and transfer-complete window ends |
+| `test_config.py` | `config.yaml` validation: DNSExfiltrator configurations, durations, replays, pcaps |
+| `test_watchers.py` | Phase timers, transfer and process-end watchers, transfer progress |
+| `test_docker_commands.py` | Container commands and the generated BIND configuration (Docker is mocked) |
+| `test_exfil_volume.py` | DNSExfiltrator net volume, ULV/DLV shares, Paxson bound per window |
+| `test_paxson_bound.py` | The Paxson bound itself (`detection/paxson_bound.py`) |
+| `test_run_report.py` | Run directory, `run.json`, `run.log`, charts, `report.html`, metrics, dashboard controls |
+| `test_dashboard.py` | Dashboard server: run listing, control endpoint protection, log chunks |
+| `test_wartime_wiring.py` | Order of the Docker orchestration steps in `main.py`, checked on its source |
 
-```bash
-python3 -m unittest discover -s tests -t . -v
-```
+The dashboard server tests bind a local port and are skipped where that is not permitted.
 
 After a run with DNSExfiltrator windows, check the bound against the known payload:
 

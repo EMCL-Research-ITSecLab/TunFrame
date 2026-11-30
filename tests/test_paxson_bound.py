@@ -1,6 +1,6 @@
 """Unit tests of the Paxson bound (detection/paxson_bound.py).
 
-Run from the project root: ``python -m unittest discover -s tests -t . -v``
+Run from the project root: ``python3 -m pytest tests/test_paxson_bound.py``
 """
 import os
 import random
