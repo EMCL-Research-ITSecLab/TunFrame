@@ -43,8 +43,11 @@
   </section>
 
   <section class="card span-8" aria-labelledby="h-dns">
-    <h2 id="h-dns">DNS traffic <span class="muted small">queries per second</span></h2>
+    <h2 id="h-dns">DNS traffic <span class="muted small">queries per second · each panel on its own scale</span></h2>
+    <div class="panel-label">All queries</div>
     <div class="chart" id="chart-dns"></div>
+    <div class="panel-label">Tunnel queries <span class="muted small" id="dns-tunnel-share"></span></div>
+    <div class="chart" id="chart-dns-tunnel"></div>
   </section>
 
   <section class="card span-6" aria-labelledby="h-cpu">
@@ -96,7 +99,10 @@
       <div class="mini-kpis" id="det-kpis"></div>
       <div class="subgrid">
         <div><h3>Precision, recall and F1 by configuration</h3><div class="chart" id="chart-det-prf"></div></div>
-        <div><h3>Leaked share before the alarm <span class="muted small">lower is better</span></h3><div class="chart" id="chart-det-leak"></div></div>
+        <div><h3>Leaked before the alarm <span class="muted small">lower is better</span><span class="spacer"></span>
+          <span role="group" aria-label="Leak measure" id="det-leak-mode" class="seg">
+            <button data-leak="bytes" aria-pressed="true">Bytes</button><button data-leak="share" aria-pressed="false">Share</button></span></h3>
+          <div class="chart" id="chart-det-leak"></div></div>
       </div>
       <h3>Per configuration</h3>
       <div class="table-wrap"><table id="det-table"></table></div>
@@ -109,8 +115,36 @@
     <div class="table-wrap"><table id="config-rank"></table></div>
   </section>
 
+  <section class="card span-12" id="compare-card" aria-labelledby="h-compare">
+    <h2 id="h-compare">Compare <span class="muted small" id="cmp-sub"></span><span class="spacer"></span>
+      <span role="group" aria-label="Compare" id="cmp-mode" class="seg">
+        <button data-mode="detectors" aria-pressed="true">Two detectors</button><button data-mode="configs" aria-pressed="false">Two configurations</button></span></h2>
+    <div class="compare-controls">
+      <label><span class="swatch" id="cmp-a-swatch"></span>A <select id="cmp-a" aria-label="First to compare"></select></label>
+      <span class="muted">vs.</span>
+      <label><span class="swatch" id="cmp-b-swatch"></span>B <select id="cmp-b" aria-label="Second to compare"></select></label>
+      <button class="btn" id="cmp-swap" type="button" title="Swap A and B">⇄</button>
+    </div>
+    <div class="mini-kpis" id="cmp-facts" hidden></div>
+    <div class="table-wrap"><table id="cmp-summary"></table></div>
+    <h3><span id="cmp-chart-title"></span><span class="spacer"></span></h3>
+    <div class="card-controls"><span role="group" aria-label="Compared metric" id="cmp-metric" class="seg"></span></div>
+    <div class="chart" id="chart-cmp"></div>
+    <h3 id="cmp-table-title"></h3>
+    <div class="table-wrap"><table id="cmp-table"></table></div>
+  </section>
+
+  <section class="card span-12" id="paxsonrank-card" aria-labelledby="h-paxsonrank">
+    <h2 id="h-paxsonrank">Paxson bound by domain <span class="muted small">upper bound on the bytes the queries to each tunnel domain can carry, per window, whatever the encoding · click a column to sort</span></h2>
+    <div class="table-wrap"><table id="paxson-rank"></table></div>
+  </section>
+
   <section class="card span-6" id="tradeoff-card" aria-labelledby="h-tradeoff">
-    <h2 id="h-tradeoff">Detection trade-off <span class="muted small">recall over FPR · one point per configuration</span></h2>
+    <h2 id="h-tradeoff">Leakage over false alarms <span class="muted small" id="tradeoff-sub">lower left is better</span><span class="spacer"></span>
+      <span role="group" aria-label="Leakage measure" id="tradeoff-y" class="seg">
+        <button data-y="net_up_bytes" aria-pressed="true">Net leak</button><button data-y="ulv_percent" aria-pressed="false">ULV %</button></span>
+      <span role="group" aria-label="Points" id="tradeoff-mode" class="seg">
+        <button data-mode="means" aria-pressed="true">Detector means</button><button data-mode="configs" aria-pressed="false">Per configuration</button></span></h2>
     <div class="chart" id="chart-tradeoff"></div>
   </section>
   <section class="card span-6" id="sweeps-card" aria-labelledby="h-sweeps">

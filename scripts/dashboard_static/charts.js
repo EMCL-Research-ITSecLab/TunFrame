@@ -197,10 +197,19 @@ const TF = (() => {
     const width = Math.max(el.clientWidth, 260), sec = opts.sections;
     const shown = g => g.name.length > 26 ? `${g.name.slice(0, 25)}…` : g.name;
     const longest = Math.max(...groups.map(g => shown(g).length));
+    // opts.thin (histograms with an ordered axis): instead of rotating, label only every
+    // n-th group with its short tick label (opts.tickLabel) so the labels never overlap;
+    // the tooltip still names the full bin.
+    const tick = g => opts.tickLabel ? opts.tickLabel(g) : shown(g);
+    let every = 1;
+    if (opts.thin) {
+      const need = Math.max(...groups.map(g => tick(g).length)) * 7 + 8, slot = (width - 56) / groups.length;
+      every = [1, 2, 5, 10, 20, 50, 100].find(k => k * slot >= need) || 100;
+    }
     // Rotate (-35°) once the labels would not fit side by side; the label band then grows
     // with the longest label (≈3.6 px down and 5.1 px left per character) so names never
     // run into the group labels below or out of the card on the left.
-    const longLabels = groups.length > 1 && longest * 7 + 8 > (width - 56) / groups.length;
+    const longLabels = !opts.thin && groups.length > 1 && longest * 7 + 8 > (width - 56) / groups.length;
     const labelBand = longLabels ? 18 + Math.ceil(longest * 3.6) : 24;
     const gw0 = (width - 56) / groups.length;
     // Left padding so that no rotated label reaches past the left edge of the chart.
@@ -226,11 +235,12 @@ const TF = (() => {
         const raw = g.values[n], v = Math.min(Number(raw ?? 0), yMax);
         const x = cx - total / 2 + ni * (bw + 2), top = Y(v), base = Y(0), h = base - top, r = Math.min(4, h, bw / 2);
         if (h > 0.5) svg += `<path d="M${x},${base} V${top + r} Q${x},${top} ${x + r},${top} H${x + bw - r} Q${x + bw},${top} ${x + bw},${top + r} V${base} Z" style="fill:${opts.colorOf(n)}"/>`;
-        hits.push({group: g.name, name: n, value: raw == null ? "–" : fmt(Number(raw)), color: opts.colorOf(n)});
+        hits.push({group: g.name, name: opts.tipName ? opts.tipName(n) : n, color: opts.colorOf(n),
+                   value: g.tips?.[n] ?? (raw == null ? "–" : fmt(Number(raw)))});
         svg += `<rect class="bar-hit" data-h="${hits.length - 1}" x="${x - 1}" y="${pad.t}" width="${bw + 2}" height="${ph}" fill="transparent"/>`;
       });
-      const label = shown(g);
-      svg += longLabels
+      const label = opts.thin ? (gi % every === 0 ? tick(g) : "") : shown(g);
+      if (label) svg += longLabels
         ? `<text transform="translate(${cx},${Y(0) + 12}) rotate(-35)" text-anchor="end">${esc(label)}</text>`
         : `<text x="${cx}" y="${Y(0) + 16}" text-anchor="middle">${esc(label)}</text>`;
     });
@@ -320,12 +330,14 @@ const TF = (() => {
     const yt = opts.yMax != null ? niceTicks(opts.yMax, 5) : niceTicks(Math.max(...pts.map(p => p.y)) || 1, 4);
     const xMax = xt[xt.length - 1] || 1, yMax = yt[yt.length - 1] || 1;
     const pw = width - pad.l - pad.r, ph = height - pad.t - pad.b;
-    const X = x => pad.l + x / xMax * pw, Y = y => pad.t + ph - y / yMax * ph;
+    // opts.inset: keep points off the axis lines (values at 0 or at the maximum stay visible).
+    const ins = opts.inset || 0;
+    const X = x => pad.l + ins + x / xMax * (pw - 2 * ins), Y = y => pad.t + ph - ins - y / yMax * (ph - 2 * ins);
     const xf = opts.xFmt || fmtCompact, yf = opts.yFmt || fmtCompact;
     let svg = `<svg viewBox="0 0 ${width} ${height}" height="${height}" role="img" aria-label="${esc(opts.label || "")}">`;
     for (const t of yt) svg += `<line x1="${pad.l}" x2="${width - pad.r}" y1="${Y(t)}" y2="${Y(t)}" stroke="var(--grid)"/><text x="${pad.l - 6}" y="${Y(t) + 4}" text-anchor="end">${esc(yf(t))}</text>`;
     for (const t of xt) svg += `<line x1="${X(t)}" x2="${X(t)}" y1="${pad.t}" y2="${pad.t + ph}" stroke="var(--grid)"/><text x="${X(t)}" y="${pad.t + ph + 16}" text-anchor="middle">${esc(xf(t))}</text>`;
-    svg += `<line x1="${pad.l}" x2="${width - pad.r}" y1="${Y(0)}" y2="${Y(0)}" stroke="var(--baseline)"/>`;
+    svg += `<line x1="${pad.l}" x2="${width - pad.r}" y1="${pad.t + ph}" y2="${pad.t + ph}" stroke="var(--baseline)"/>`;
     if (opts.xLabel) svg += `<text x="${pad.l + pw / 2}" y="${height - 4}" text-anchor="middle">${esc(opts.xLabel)}</text>`;
     if (opts.yLabel) svg += `<text transform="translate(12,${pad.t + ph / 2}) rotate(-90)" text-anchor="middle">${esc(opts.yLabel)}</text>`;
     pts.forEach((p, i) => {

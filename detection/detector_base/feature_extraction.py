@@ -493,3 +493,34 @@ def validate_fqdn(logline: Dict) -> bool:
         return FQDN(fqdn).is_valid
     except (ValueError, TypeError, UnicodeError):
         return False
+
+# Characters a DNS name may contain on the wire as TunFrame treats it: ASCII letters, digits,
+# hyphen and underscore (_dmarc, _domainkey, _tcp), with dots between the labels. Anything else
+# (non-ASCII letters, U+FFFD from undecodable bytes, control characters, spaces, '*', '/', the
+# backslash escapes the collector writes for special bytes) is a non-DNS character.
+_NON_DNS_CHARACTER = re.compile(r"[^A-Za-z0-9_.-]")
+# Problems that raise an alarm for every detector in wartime (see detection/evaluate.py).
+AUTO_ALARM_PROBLEMS = frozenset({"non_dns_character"})
+
+
+def query_name_problem(qname):
+    """Why a query name cannot be evaluated as is, or ``None`` if it can.
+
+    * ``"non_dns_character"``: a character other than ASCII letters, digits,
+      ``-``, ``_`` and the dots between labels. In wartime such a line raises
+      an alarm on its registered domain for every detector.
+    * ``"empty_label"``: a leading dot or ``..`` inside the name (one trailing
+      root dot is fine). Dropped.
+    * ``None``: only DNS characters, including underscores and labels longer
+      than 63 characters (valid DNS, though not valid host names).
+
+    A name without a registered domain is checked separately by the caller.
+    """
+    if not isinstance(qname, str):
+        return "empty_label"
+    name = qname[:-1] if qname.endswith(".") else qname
+    if _NON_DNS_CHARACTER.search(name):
+        return "non_dns_character"
+    if not name or name.startswith(".") or ".." in name:
+        return "empty_label"
+    return None

@@ -50,10 +50,11 @@ python3 scripts/dashboard.py        # live dashboard on http://127.0.0.1:8050 (s
 
 Results go to `results/<name>_<timestamp>/`: one JSON file per window, the run state, the live metrics, the logs, charts and `report.html` (see [Output](documentation/output.md)).
 
-Offline checks of the harness (no Docker needed):
+Tests (no Docker needed):
 
 ```bash
-python3 scripts/repro_harness.py
+pip install -r requirements-dev.txt
+python3 -m pytest tests
 ```
 
 ## Documentation

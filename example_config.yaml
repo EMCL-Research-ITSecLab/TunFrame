@@ -9,9 +9,12 @@ detectors:
   active: ["MarkAll"]          # detector directory names; omit to load all
 
 timing:
-  wartime_duration: 60         # per configuration in DNSExfiltrator mode
-  peacetime_duration: 20       # 0 disables peacetime
-  benign_only_duration: 0      # benign-only window after peacetime (FPR without tunnel traffic); 0 disables it
+  # Durations: 20m, 5h, 90s, 1h30m, 1.5h ... (a plain number means minutes).
+  # Window lengths can also be until_finished. timing.wartime_duration sets both at once.
+  replay_duration: until_finished          # until the pcap has been replayed (or a duration)
+  dnsexfiltrator_duration: until_finished  # until the file has arrived (or a duration: upper bound)
+  peacetime_duration: 20m       # 0 disables peacetime
+  benign_only_duration: 0       # benign-only window after peacetime (FPR without tunnel traffic); 0 disables it
 
 allowlist:
   global_allowlist_path: ""    # e.g. "./allowlists/tranco.csv"
@@ -27,7 +30,14 @@ traffic:
     pcap: "tunneling.pcap"
     pps: 0
     tunneling_domains: ["tunnel.com"]   # replay only: the tunnel domains in the pcap (ground truth)
-    tunnel_server_ip: 192.168.4.4   # must be in 192.168.0.0/16
+    # Several pcaps, one window each (instead of pcap + tunneling_domains):
+    # pcaps:
+    #   - pcap: "iodine-NULL.pcap"
+    #     tunneling_domains: ["ggy666.tk"]
+    #   - pcap: "dnscat2.pcap"
+    #     tunneling_domains: ["example.com"]
+    #     name: "dnscat2"         # window name (default tunnel_replay_<file stem>)
+    #     pps: 100                # optional, default traffic.tunnel.pps
     expansion_factor: 1.6      # tunnel replay window only
 
 dnsexfiltrator:
@@ -55,6 +65,12 @@ dnsexfiltrator:
       throttle: 20
       throttle_random: 10
       label_max_size: 30
+
+# Paxson bound (upper bound on the bytes the tunnel queries can carry): compressors to try,
+# the smallest output counts. Default and the paper's set: deflate, bzip2, ppmd.
+metrics:
+  paxson:
+    compressors: ["deflate", "bzip2", "ppmd"]
 
 output:
   logdir: "./results/"
