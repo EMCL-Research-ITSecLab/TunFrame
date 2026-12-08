@@ -3,3 +3,7 @@ joblib
 numpy
 scikit-learn
 torch
+Levenshtein
+jellyfish
+mmh3
+scikit-learn
