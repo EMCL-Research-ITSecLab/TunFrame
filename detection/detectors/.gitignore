@@ -1,0 +1,27 @@
+# Trained models are distributed separately in the model bundle.
+**/model/
+**/model-*/
+**/checkpoints/
+
+*.job
+*.joblib
+*.pkl
+*.pickle
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ubj
+*.h5
+*.hdf5
+*.keras
+*.onnx
+*.ckpt
+*.tflite
+*.pb
+*.sav
+*.model
+*.npy
+*.npz
+*.ckpt.index
+*.ckpt.data-*
