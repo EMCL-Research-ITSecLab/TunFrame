@@ -1,16 +1,12 @@
 """Event-time, full-window adapter. Ports intentionally do not split flows."""
 from collections import defaultdict,deque
 import math
-from urllib.parse import SplitResult
-import tldextract
 
 from detection.detector_base.detector_base import Detector
+from detection.detector_base.feature_extraction import registered_domain
 from detection.detectors.TimeFrequencyDNS.config import MODEL_PATH,VARIANT,MAX_PACKETS
 from detection.detectors.TimeFrequencyDNS.features import from_collector,window_features
 from detection.detectors.TimeFrequencyDNS.model import TimeFrequencyModel
-
-_suffixes=tldextract.TLDExtract(suffix_list_urls=(),cache_dir=None)
-
 
 class TimeFrequencyDNS(Detector):
     def __init__(self):
@@ -19,10 +15,13 @@ class TimeFrequencyDNS(Detector):
         self.discard_until=float('-inf')
         self.counts=dict(windows=0,alerted_windows=0,excluded=0,late_packets=0,capacity_dropped=0,incomplete_windows=0)
 
-    def reset(self):
-        super().reset();self.history.clear();self.next_end=None;self.watermark=float('-inf');self.retained=0
+    def on_phase_reset(self):
+        self.history.clear();self.next_end=None;self.watermark=float('-inf');self.retained=0
         self.discard_until=float('-inf')
-        self.counts={key:0 for key in self.counts}
+
+    def reset(self, clear_allowlist=False, reset_state=True):
+        super().reset(clear_allowlist=clear_allowlist, reset_state=reset_state)
+        self.counts=dict(windows=0,alerted_windows=0,excluded=0,late_packets=0,capacity_dropped=0,incomplete_windows=0)
 
     def advance(self,timestamp):
         if self.next_end is None:return
@@ -46,7 +45,7 @@ class TimeFrequencyDNS(Detector):
                         for packet in packets:
                             if packet.response or packet.timestamp>=self.next_end:continue
                             for name in packet.names:
-                                domain=_suffixes.extract_urllib(SplitResult('',name,'','','')).top_domain_under_public_suffix.lower()
+                                domain=registered_domain(name)
                                 if domain:self.alarms.add(domain)
             self.next_end+=self.model.step
             if not self.history and self.next_end<=timestamp:

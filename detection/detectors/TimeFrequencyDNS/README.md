@@ -38,3 +38,5 @@ Native alarms concern IP pairs/windows; the legacy API projects them onto
 observed query domains, which is not domain attribution. Late, malformed and
 capacity-dropped packets are counted. TCP stream/fragment reassembly is absent.
 Detailed outputs stay in ignored `results/`; no exact paper reproduction is claimed.
+
+Framework metric-only resets preserve packet history and the observation clock; full resets clear them. Window counters reset per phase, and alarms use the framework’s registered-domain keys.
