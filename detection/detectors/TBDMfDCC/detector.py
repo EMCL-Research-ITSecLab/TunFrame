@@ -1,13 +1,9 @@
 """Framework adapter for the authors' DistilBERT DNS classifier."""
 from detection.detector_base.detector_base import Detector
-from urllib.parse import SplitResult
-import tldextract
+from detection.detector_base.feature_extraction import get_registered_domain
 from detection.detectors.TBDMfDCC.config import (MODEL_DIR, MAX_LENGTH, VARIANT,
                                                IMPROVED_MODEL_DIR, IMPROVED_MAX_LENGTH)
 from detection.detectors.TBDMfDCC.model import DNSClassifier
-
-_suffixes = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None)
-
 
 class TBDMfDCC(Detector):
     def __init__(self, variant=None):
@@ -25,8 +21,7 @@ class TBDMfDCC(Detector):
         if not isinstance(name, str) or not name:
             return
         # Payload labels may contain '/' or '@'; a DNS name is not a URL.
-        parsed = _suffixes.extract_urllib(SplitResult('', name.rstrip('.'), '', '', ''))
-        domain = parsed.top_domain_under_public_suffix.lower()
+        domain = get_registered_domain(logline)
         if not domain or domain in self.alarms:
             return
         # The authors' DNS datasets contain absolute names with a trailing dot.

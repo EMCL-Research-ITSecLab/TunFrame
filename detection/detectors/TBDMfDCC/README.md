@@ -46,3 +46,5 @@ The local 400-row comparison gave authors: TP=0, FP=92, TN=208, FN=100;
 improved: TP=100, FP=1, TN=299, FN=0. The source split has two DNS names
 shared by training and testing. These small-dataset results do not establish
 generalization to new domains or reproduce the paper's full experiment.
+
+Alarm keys use the framework’s canonical registered-domain helper. Both checkpoint variants follow its phase-reset and evaluation APIs.
