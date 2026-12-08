@@ -20,6 +20,7 @@ import time
 import json
 import re
 import shlex
+import math
 import yaml
 from pathlib import Path, PurePosixPath
 import sys
@@ -29,7 +30,6 @@ import warnings
 from datetime import datetime
 import shutil
 import filecmp
-import ipaddress
 import copy
 import signal
 
@@ -40,13 +40,14 @@ warnings.filterwarnings('ignore', category=UserWarning, module='sklearn')
 PROJECT_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from detection.evaluate import load_detectors, run_peacetime, run_wartime, generate_allowlists, save_results, load_global_allowlist, wartime_stop_event, transfer_complete_event, request_wartime_stop, reset_wartime_stop, peacetime_stop_event, peacetime_done, cfg_safe_get, format_duration
+from detection.evaluate import load_detectors, run_peacetime, run_wartime, generate_allowlists, save_results, load_global_allowlist, wartime_stop_event, transfer_complete_event, request_wartime_stop, reset_wartime_stop, peacetime_stop_event, peacetime_done, cfg_safe_get, format_duration, finish_window, clear_window_finish
 from detection.detector_base.readfile import readjson, log_end_offset
 from detection.detector_base.feature_extraction import normalize_name, normalize_tunneling_domains, get_registered_domain, parse_subdomain_case
 from config.dns_config_generator import generate_all_configs, BIND_SERVERS, RNDC_CONTAINER_KEY_PATH
 from detection.reporting import RunReport, ReportLogHandler
 from detection.monitoring import MetricsSampler, ControlWatcher
 from detection.exfil_payload import DNSExfilPayload
+from detection.paxson_bound import PaxsonWindow, parse_compressors, window_case
 from detection.report_charts import build_report, fmt_bytes
 
 CONFIG_PATH = PROJECT_ROOT / "config.yaml"
@@ -328,16 +329,24 @@ def _replay_logfile(label: str) -> str:
     return f"{REPLAY_LOG_DIR}/{label}.log"
 
 
+def replay_path(pcap: str) -> str:
+    """The pcap argument tcpreplay gets: relative to /app (traffic.pcap_path), never option-like."""
+    return pcap if pcap.startswith("./") else f"./{pcap}"
+
+
 def managed_replay_start(label: str, pcap: str, pps) -> None:
     """Start a tcpreplay in the replayer container, detached, capturing its stats."""
     if not pcap:
         logger.warning(f"[-] Skipping {label} replay (no pcap)")
         return
-    rate = "" if (pps is None or pps <= 0) else f"--pps={pps} "
+    # Values are validated at setup (parse_pps, validate_pcap_name); quote them anyway, they go
+    # through a shell. "./" keeps a pcap name from ever being read as a tcpreplay option.
+    valid_rate = isinstance(pps, (int, float)) and not isinstance(pps, bool) and math.isfinite(pps) and pps > 0
+    rate = f"--pps={shlex.quote(str(pps))} " if valid_rate else ""
     logfile = _replay_logfile(label)
     inner = (
         f"mkdir -p {REPLAY_LOG_DIR} && cd /app && "
-        f"exec tcpreplay {rate}-i replay0 {shlex.quote(pcap)} > {shlex.quote(logfile)} 2>&1"
+        f"exec tcpreplay {rate}-i replay0 {shlex.quote(replay_path(pcap))} > {shlex.quote(logfile)} 2>&1"
     )
     rate_desc = "original speed" if not rate else f"{pps} PPS"
     logger.info(f"[+] Starting {label} replay ({rate_desc}) from {pcap}")
@@ -433,6 +442,21 @@ def config_subdomain_case(cfg: dict) -> str:
     return parse_subdomain_case(cfg_safe_get(cfg, ['global', 'subdomain_case']))
 
 
+def config_paxson_compressors(cfg: dict) -> tuple:
+    """Return ``metrics.paxson.compressors`` (default: deflate, bzip2, ppmd), see ``parse_compressors()``."""
+    return parse_compressors(cfg_safe_get(cfg, ['metrics', 'paxson', 'compressors']))
+
+
+def paxson_window_for(cfg: dict, domains, source: str, encoding: str = None) -> PaxsonWindow:
+    """Paxson collector for a window's tunnel domains.
+
+    ``source`` is ``dnsexfiltrator`` (the domains carry one transfer, case
+    follows the encoding), ``replay`` or ``other``; see ``resolve_case()``.
+    """
+    return PaxsonWindow(window_case(domains, config_subdomain_case(cfg), source, encoding),
+                        one_transfer=source == "dnsexfiltrator", compressors=config_paxson_compressors(cfg))
+
+
 def config_expansion_factor(config: dict) -> float:
     """Return the expansion factor for one DNSExfiltrator configuration.
 
@@ -446,7 +470,7 @@ def config_expansion_factor(config: dict) -> float:
         float: Expansion factor (1.0 for an unknown encoding, with a warning).
     """
     if config.get('expansion_factor') is not None:
-        return float(config['expansion_factor'])
+        return parse_expansion_factor(config['expansion_factor'], f"dnsexfiltrator {config.get('name', '')}.expansion_factor")
     encoding = str(config.get('encoding', '')).lower()
     if encoding not in ENCODING_EXPANSION_FACTORS:
         logger.warning(f"[!] Unknown encoding '{encoding}', using expansion factor 1.0")
@@ -463,21 +487,25 @@ class PhaseTimer:
 
     Args:
         event: Stop event to set when the duration has elapsed.
-        duration: Phase duration in seconds.
+        duration: Phase duration in seconds; ``None`` for a window that runs
+            until its tunnel has finished (no timer at all).
     """
 
-    def __init__(self, event: threading.Event, duration: float):
-        self._timer = threading.Timer(duration, event.set)
-        self._timer.daemon = True
+    def __init__(self, event: threading.Event, duration):
+        self._timer = threading.Timer(duration, event.set) if duration is not None else None
+        if self._timer:
+            self._timer.daemon = True
 
     def start(self) -> "PhaseTimer":
         """Start the timer and return self."""
-        self._timer.start()
+        if self._timer:
+            self._timer.start()
         return self
 
     def cancel(self) -> None:
         """Cancel the timer; a no-op if it already fired."""
-        self._timer.cancel()
+        if self._timer:
+            self._timer.cancel()
 
 
 class TransferWatcher:
@@ -545,6 +573,97 @@ class TransferWatcher:
             self._cancelled.wait(self._poll)
 
 
+def process_running(container: str, pattern: str):
+    """``True``/``False`` whether a process matching ``pattern`` (``pgrep -f``) runs in ``container``.
+
+    ``None`` if that cannot be told (``docker exec`` failed), so a hiccup is
+    never mistaken for the process having exited.
+    """
+    try:
+        res = subprocess.run(["docker", "exec", container, "pgrep", "-f", pattern],
+                             capture_output=True, text=True, timeout=10, check=False)
+    except Exception:
+        return None
+    return {0: True, 1: False}.get(res.returncode)
+
+
+class ProcessEndWatcher:
+    """Call ``on_end()`` once a process in a container has exited (windows that run until finished).
+
+    Polls ``pgrep -f pattern`` every ``poll_interval`` seconds. The process
+    counts as exited once it was seen running and is gone, or when it was
+    never seen within ``startup_grace`` seconds (it finished before the first
+    poll, or never started). Must be cancelled when the window ends.
+    """
+
+    def __init__(self, container: str, pattern: str, on_end, poll_interval: float = 2.0,
+                 startup_grace: float = 10.0):
+        self._container, self._pattern, self._on_end = container, pattern, on_end
+        self._poll, self._grace = poll_interval, startup_grace
+        self._cancelled = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> "ProcessEndWatcher":
+        self._thread.start()
+        return self
+
+    def cancel(self) -> None:
+        self._cancelled.set()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled.is_set()
+
+    def _run(self) -> None:
+        started, seen = time.monotonic(), False
+        while not self._cancelled.wait(self._poll):
+            running = process_running(self._container, self._pattern)
+            if running:
+                seen = True
+            elif running is False and (seen or time.monotonic() - started >= self._grace):
+                if not self._cancelled.is_set():
+                    self._on_end(self)
+                return
+
+
+def replay_end_watcher(pcap: str, settle_seconds: float = 2.0) -> ProcessEndWatcher:
+    """End a tunnel replay window once its ``tcpreplay`` has replayed the whole pcap.
+
+    Reason ``replay_complete`` when tcpreplay wrote its final statistics,
+    ``replay_ended`` when it exited without them (e.g. an unreadable pcap).
+    """
+    def on_end(watcher):
+        # Give the collector time to write the last replayed packets.
+        if watcher._cancelled.wait(settle_seconds):
+            return
+        res = subprocess.run(["docker", "exec", "pcap-replayer", "cat", _replay_logfile("tunnel")],
+                             capture_output=True, text=True, check=False)
+        if re.search(r"Actual:\s+\d+\s+packets", res.stdout or ""):
+            logger.info(f"[+] Tunnel replay of {pcap} finished; ending the window once the log is caught up")
+            finish_window("replay_complete")
+        else:
+            logger.warning(f"[!] tcpreplay of {pcap} exited without statistics; ending the window. "
+                           f"Its output: {(res.stdout or res.stderr or '').strip()[-300:]}")
+            finish_window("replay_ended")
+    return ProcessEndWatcher("pcap-replayer", f"replay0 {re.escape(replay_path(pcap))}", on_end)
+
+
+def client_end_watcher(grace_seconds: float = 6.0) -> ProcessEndWatcher:
+    """End a DNSExfiltrator window when the client exits without the transfer completing.
+
+    The client is one-shot: it exits after the transfer or after giving up
+    (retries exhausted). After it exits the server gets ``grace_seconds`` to
+    report the file as saved (``TransferWatcher``); otherwise the window
+    ends with reason ``client_exited``.
+    """
+    def on_end(watcher):
+        if transfer_complete_event.wait(grace_seconds) or watcher.cancelled:
+            return
+        logger.warning("[!] DNSExfiltrator client exited without the server saving the file; ending the window")
+        finish_window("client_exited")
+    return ProcessEndWatcher("dnsexfiltrator-client", "DNSExfiltrator.exe", on_end)
+
+
 def wartime_end_info(counts: dict, watcher: "TransferWatcher" = None) -> dict:
     """Describe how a wartime window ended, for the results metadata.
 
@@ -561,12 +680,224 @@ def wartime_end_info(counts: dict, watcher: "TransferWatcher" = None) -> dict:
 
 BENIGN_WINDOW = "benign_only"  # name of the benign-only window and its results file
 REPLAY_WINDOW = "tunnel_replay"  # name of the tunnel pcap replay window and its results file
+REPLAY_ENTRY_KEYS = {"name", "pcap", "tunneling_domains", "pps", "expansion_factor"}
+
+
+def validate_pcap_name(value, key: str) -> str:
+    """Return a pcap name that stays inside ``traffic.pcap_path`` and cannot act as a tcpreplay option.
+
+    A file name or relative path below ``traffic.pcap_path``: not absolute, no
+    ``..``, not starting with ``-``, printable characters only.
+
+    Raises:
+        ValueError: Otherwise.
+    """
+    name = value.strip() if isinstance(value, str) else ""
+    parts = PurePosixPath(name).parts
+    if (not name or len(name) > 255 or not name.isprintable() or name.startswith(("-", "/", "~"))
+            or "\\" in name or ".." in parts):
+        raise ValueError(f"{key} must be a pcap file name inside traffic.pcap_path (no absolute path, no '..', "
+                         f"not starting with '-'); got {value!r}")
+    return name
+
+
+def parse_pps(value, key: str):
+    """Replay rate: ``None`` (unset or 0: original timing) or a positive finite number of packets per second.
+
+    Raises:
+        ValueError: For anything else (text, negative, ``nan``/``inf``).
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{key} must be a number of packets per second (0 or unset: original timing); got {value!r}")
+    return value or None
+
+
+def parse_expansion_factor(value, key: str) -> float:
+    """Expansion factor: unset means 1; otherwise a finite number > 0.
+
+    Raises:
+        ValueError: For anything else.
+    """
+    if value is None:
+        return 1.0
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{key} must be a number > 0; got {value!r}")
+    return float(value)
+
+
+def get_tunnel_replays(cfg: dict) -> list:
+    """Return the tunnel pcap replays of the run, one window each, in configured order.
+
+    Two forms (only one may be used):
+
+    * ``traffic.tunnel.pcap`` with ``traffic.tunnel.tunneling_domains``: one
+      window named ``tunnel_replay`` (the original single-pcap form).
+    * ``traffic.tunnel.pcaps``: a list of ``{pcap, tunneling_domains, name,
+      pps, expansion_factor}``; ``name`` defaults to ``tunnel_replay_<file
+      stem>``, ``pps`` and ``expansion_factor`` to ``traffic.tunnel.pps`` and
+      ``traffic.tunnel.expansion_factor``.
+
+    Returns:
+        list: ``{"name", "pcap", "tunneling_domains", "pps", "expansion_factor"}``
+        per replay; empty unless ``traffic.tunnel.replay`` is set.
+
+    Raises:
+        ValueError: Both forms set, an entry without pcap or tunneling domains,
+            an unknown key, a domain that is not an eTLD+1, or two replays with
+            the same window name.
+    """
+    if not cfg_safe_get(cfg, ["traffic", "tunnel", "replay"], False):
+        return []
+    tunnel = cfg_safe_get(cfg, ["traffic", "tunnel"], {}) or {}
+    default_pps = parse_pps(tunnel.get("pps"), "traffic.tunnel.pps")
+    default_factor = parse_expansion_factor(tunnel.get("expansion_factor"), "traffic.tunnel.expansion_factor")
+    entries = tunnel.get("pcaps")
+    if entries is not None:
+        if tunnel.get("pcap") or tunnel.get("tunneling_domains"):
+            raise ValueError("Use either traffic.tunnel.pcaps or traffic.tunnel.pcap with "
+                             "traffic.tunnel.tunneling_domains, not both")
+        if not isinstance(entries, list) or not entries:
+            raise ValueError("traffic.tunnel.pcaps must be a non-empty list of {pcap, tunneling_domains}")
+    else:
+        entries = [{"name": REPLAY_WINDOW, "pcap": tunnel.get("pcap"),
+                    "tunneling_domains": tunnel.get("tunneling_domains")}]
+    replays, names = [], set()
+    for i, entry in enumerate(entries, 1):
+        where = f"traffic.tunnel.pcaps[{i}]" if tunnel.get("pcaps") is not None else "traffic.tunnel"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{where} must be a mapping with pcap and tunneling_domains")
+        unknown = sorted(set(entry) - REPLAY_ENTRY_KEYS)
+        if unknown:
+            raise ValueError(f"{where}: unknown key(s) {', '.join(unknown)}; allowed: {', '.join(sorted(REPLAY_ENTRY_KEYS))}")
+        if not entry.get("pcap"):
+            raise ValueError(f"{where} needs a pcap (the tunnel pcap to replay)")
+        pcap = validate_pcap_name(entry.get("pcap"), f"{where}.pcap")
+        domains = normalize_tunneling_domains(entry.get("tunneling_domains") or [])
+        if not domains:
+            raise ValueError(f"{where} needs tunneling_domains (the tunnel domains in {pcap})")
+        name = str(entry.get("name") or f"{REPLAY_WINDOW}_{Path(pcap).stem}").strip()
+        if not name.isprintable() or len(name) > 120:
+            raise ValueError(f"{where}.name must be printable text of at most 120 characters; got {name!r}")
+        if name in names:
+            raise ValueError(f"Two tunnel replays are named '{name}'; give them distinct names")
+        names.add(name)
+        replays.append({
+            "name": name, "pcap": pcap, "tunneling_domains": domains,
+            "pps": parse_pps(entry["pps"], f"{where}.pps") if "pps" in entry else default_pps,
+            "expansion_factor": (parse_expansion_factor(entry["expansion_factor"], f"{where}.expansion_factor")
+                                 if "expansion_factor" in entry else default_factor),
+        })
+    return replays
+
+
+UNTIL_FINISHED = "until_finished"
+DEFAULT_PEACETIME_UNTIL_FINISHED = 20 * 60  # seconds; peacetime default when tunnel windows have no fixed length
+
+
+# Window kinds and their duration keys. replay_duration and dnsexfiltrator_duration default to
+# wartime_duration, which is also the length of the fallback window (a tool started by hand).
+WINDOW_DURATION_KEYS = {"wartime": "wartime_duration", "replay": "replay_duration",
+                        "dnsexfiltrator": "dnsexfiltrator_duration"}
+
+
+_DURATION_UNITS = {"h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
+                   "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
+                   "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1}
+# ASCII only (\d would also match other scripts' digits); a plain number is digits with an optional fraction.
+_DURATION_PART = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*([a-z]+)", re.ASCII)
+_DURATION_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+)?", re.ASCII)
+DURATION_MIN_SECONDS = 1             # a non-zero duration must be at least this long
+DURATION_MAX_SECONDS = 30 * 86400    # and at most 30 days (timers, JSON and the dashboard stay finite)
+
+
+def parse_duration(value, key: str, *, allow_until_finished: bool = False, allow_zero: bool = False):
+    """Parse a ``timing`` value to seconds.
+
+    Accepted: a plain number (minutes, as before), or a string such as
+    ``"5h"``, ``"20m"``, ``"90s"``, ``"1h30m"``, ``"1.5h"`` or ``"2 hours 15 min"``
+    (units h/hr/hours, m/min/minutes, s/sec/seconds, combinable), and with
+    ``allow_until_finished`` the word ``until_finished`` (returns ``None``).
+
+    The result is a finite number of seconds: 0 (only with ``allow_zero``) or
+    between ``DURATION_MIN_SECONDS`` and ``DURATION_MAX_SECONDS``. Text must be
+    ASCII, at most 64 characters, and name each unit at most once.
+
+    Raises:
+        ValueError: For anything else: other types, ``nan``/``inf``, negative
+            or out-of-range values, unknown or repeated units, 0 unless ``allow_zero``.
+    """
+    hint = "e.g. 20m, 5h, 1h30m or a number of minutes" + (f", or '{UNTIL_FINISHED}'" if allow_until_finished else "")
+    error = ValueError(f"timing.{key} must be a duration ({hint}); got {value!r}")
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise error
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if len(text) > 64 or not text.isascii():
+            raise error
+        if allow_until_finished and text.replace(" ", "_").replace("-", "_") == UNTIL_FINISHED:
+            return None
+        if _DURATION_NUMBER.fullmatch(text):
+            seconds = float(text) * 60
+        else:
+            compact = text.replace(",", " ")
+            parts = _DURATION_PART.findall(compact)
+            units = [_DURATION_UNITS.get(unit) for _, unit in parts]
+            if (not parts or _DURATION_PART.sub("", compact).strip() or None in units
+                    or len(set(units)) != len(units)):
+                raise error
+            seconds = sum(float(n) * u for (n, _), u in zip(parts, units))
+    else:
+        seconds = float(value) * 60
+    if not math.isfinite(seconds) or seconds < 0:
+        raise error
+    if seconds == 0:
+        if allow_zero:
+            return 0.0
+        raise ValueError(f"timing.{key} must be longer than 0 ({hint}); got {value!r}")
+    if not DURATION_MIN_SECONDS <= seconds <= DURATION_MAX_SECONDS:
+        raise ValueError(f"timing.{key} must lie between {DURATION_MIN_SECONDS} s and "
+                         f"{DURATION_MAX_SECONDS // 86400} days; got {value!r}")
+    return seconds
+
+
+def config_window_duration(cfg: dict, kind: str = "wartime"):
+    """Length of a tunnel window of ``kind`` in seconds, or ``None`` for ``until_finished``.
+
+    ``kind`` is ``replay`` (``timing.replay_duration``), ``dnsexfiltrator``
+    (``timing.dnsexfiltrator_duration``) or ``wartime``
+    (``timing.wartime_duration``: the default of the other two, ``until_finished``
+    if unset). A value is a duration (``20m``, ``5h``, ``1h30m`` or a plain number of
+    minutes, see ``parse_duration()``) or ``until_finished``:
+
+    * replay window: minutes: runs exactly that long; ``until_finished``: ends
+      once its pcap has been replayed.
+    * DNSExfiltrator window: minutes: an upper bound, it still ends early once
+      the file has arrived (``stop_on_transfer_complete``); ``until_finished``:
+      no timer, ends once the file has arrived or the client has exited without it.
+
+    Raises:
+        ValueError: For any other value.
+    """
+    key = WINDOW_DURATION_KEYS[kind]
+    value = cfg_safe_get(cfg, ["timing", key])
+    if value is None and kind != "wartime":
+        return config_window_duration(cfg, "wartime")
+    if value is None:
+        return None  # until_finished
+    return parse_duration(value, key, allow_until_finished=True)
+
+
+def config_wartime_duration(cfg: dict):
+    """``timing.wartime_duration`` in seconds (``None``: until finished), see ``config_window_duration()``."""
+    return config_window_duration(cfg, "wartime")
 
 
 def benign_window_duration(cfg: dict) -> float:
     """Length of the benign-only window in seconds; 0 means no such window.
 
-    The benign-only window (``timing.benign_only_duration``, minutes) runs
+    The benign-only window (``timing.benign_only_duration``, a duration such as ``30m``, see ``parse_duration()``) runs
     between peacetime and the tunnel windows. It is a wartime window without
     tunnel traffic: only the benign replay runs, so every alarm
     is a false positive and it measures the FPR without adversarial load.
@@ -574,10 +905,8 @@ def benign_window_duration(cfg: dict) -> float:
     Raises:
         ValueError: If the duration is negative.
     """
-    minutes = float(cfg_safe_get(cfg, ["timing", "benign_only_duration"], 0) or 0)
-    if minutes < 0:
-        raise ValueError("timing.benign_only_duration must be >= 0")
-    return minutes * 60
+    value = cfg_safe_get(cfg, ["timing", "benign_only_duration"], 0)
+    return parse_duration(value if value is not None else 0, "benign_only_duration", allow_zero=True)
 
 
 def tunnel_windows_planned(cfg: dict) -> bool:
@@ -607,25 +936,36 @@ def add_leak_shares(results: list, counts: dict) -> None:
     ``ulv_percent`` is how much of the exfiltrated file left before the
     detector's alarm. In DNSExfiltrator mode it is exact: ``net_up_bytes`` (file
     bytes of the data chunks before the alarm) over the file size the tool
-    announced (``ulv_basis: "file"``). Otherwise, or if the size is unknown, it
-    is the share of the window's raw tunnel uplink payload (query names) that
-    passed before the alarm (``ulv_basis: "tunnel_payload"``). ``dlv_percent``
-    is the raw share for the downlink (answer records). Allowlisted tunnel
-    traffic never raises an alarm, so it counts as leaked. ``None`` when there
-    is nothing to relate to.
+    announced (``ulv_basis: "file"``). Where the net leak is the Paxson bound
+    (tunnel replays, ``net_volume_method: "paxson_bound"``) it is that bound
+    over the bound of all tunnel queries of the window (``ulv_basis:
+    "paxson_bound"``), so ULV % always relates the net leak to the whole.
+    Otherwise it is the share of the window's raw tunnel uplink payload (query
+    names) that passed before the alarm (``ulv_basis: "tunnel_payload"``). ``dlv_percent``
+    is the raw share for the downlink (answer records). ``paxson_ulv_percent``
+    is the detector's Paxson bound over the window's (``paxson_bound_bytes``).
+    Allowlisted tunnel traffic never raises an alarm, so it counts as leaked.
+    ``None`` when there is nothing to relate to.
     """
     up, down = counts.get("tunnel_up_bytes", 0), counts.get("tunnel_down_bytes", 0)
     file_bytes = counts.get("exfil_file_bytes") or counts.get("exfil_file_bytes_server")
+    paxson_total = counts.get("paxson_bound_bytes")
     for result in results or []:
         lv_up = (result.get("traffic_volume_up_bytes") or 0) + (result.get("allowlisted_tunnel_up_bytes") or 0)
         lv_down = (result.get("traffic_volume_down_bytes") or 0) + (result.get("allowlisted_tunnel_down_bytes") or 0)
         if result.get("net_up_bytes") is not None and file_bytes:
             result["ulv_percent"] = min(100.0, 100.0 * result["net_up_bytes"] / file_bytes)
             result["ulv_basis"] = "file"
+        elif result.get("net_volume_method") == "paxson_bound" and paxson_total:
+            result["ulv_percent"] = min(100.0, 100.0 * result["net_up_bytes"] / paxson_total)
+            result["ulv_basis"] = "paxson_bound"
         else:
             result["ulv_percent"] = min(100.0, 100.0 * lv_up / up) if up else None
             result["ulv_basis"] = "tunnel_payload"
         result["dlv_percent"] = min(100.0, 100.0 * lv_down / down) if down else None
+        if result.get("paxson_up_bytes") is not None:
+            result["paxson_ulv_percent"] = (min(100.0, 100.0 * result["paxson_up_bytes"] / paxson_total)
+                                            if paxson_total else None)
 
 
 def net_volume_check(counts: dict, transfer_completed) -> str:
@@ -697,6 +1037,7 @@ def build_and_save_metadata(
     responses are counted separately in ``counts``.
     """
     counts = counts or {}
+    paxson_metadata = counts.pop("paxson_metadata", None)
     add_leak_shares(results, counts)
     total_queries = counts.get("total_queries", 0)
     tunnel_queries = counts.get("tunnel_queries", 0)
@@ -746,7 +1087,11 @@ def build_and_save_metadata(
             **{key: counts[key] for key in (
                 "tunnel_net_up_bytes", "tunnel_data_queries", "tunnel_init_queries", "tunnel_dilution_queries",
                 "tunnel_retried_queries", "exfil_file_bytes", "exfil_file_bytes_server", "init_encoding",
-                "source_file_bytes", "net_volume_check", "window_seconds") if key in counts},
+                "source_file_bytes", "net_volume_check", "window_seconds", "tunnel_net_method",
+                "paxson_bound_bytes", "paxson_tunnel_queries", "paxson_one_transfer",
+                "tunnel_active_seconds", "exfil_rate_bytes_per_s", "net_rate_bytes_per_s", "paxson_net_ratio",
+                "paxson_by_domain", "paxson_groups", "dropped_lines", "dropped_queries", "dropped_tunnel_lines",
+                "dropped_other_domains_lines", "dropped_names") if key in counts},
             "unique_domains": len(alldomains),
             "logfile": str(LOGFILE)
         },
@@ -760,6 +1105,7 @@ def build_and_save_metadata(
         "run_info": get_run_info(),
         "run_status": {"status": status, "reason": status_reason},
         "wartime_end": wartime_end,
+        "paxson_bound": paxson_metadata,
     }
     save_results(str(results_file), results, metadata)
     get_report(cfg).record_config(
@@ -796,7 +1142,7 @@ def get_run_info() -> dict:
         except ImportError:  # pragma: no cover
             _pkg_version = None
         libraries = {}
-        for package in ("tldextract", "fqdn", "PyYAML"):
+        for package in ("tldextract", "fqdn", "PyYAML", "pyppmd", "dnspython"):
             try:
                 libraries[package] = _pkg_version(package) if _pkg_version else ""
             except Exception:
@@ -1008,6 +1354,8 @@ RENAMED_CONFIG_KEYS = {
     ('detector', 'names'): "use detectors.active (list of detector directory names)",
 }
 IGNORED_CONFIG_KEYS = {
+    ('traffic', 'tunnel', 'tunnel_server_ip'): "no longer needed: DNSExfiltrator domains are always forwarded "
+                                               "to the dnsexfiltrator-server container (192.168.4.4)",
     ('traffic', 'tunnel', 'docker'): "live tunneling is configured in the dnsexfiltrator section",
     ('traffic', 'tunnel', 'toolname'): "not used",
     ('allowlist', 'local_allowlist_dir'): "saved per-detector allowlists are not supported; use a peacetime phase",
@@ -1020,17 +1368,19 @@ IGNORED_CONFIG_KEYS = {
 KNOWN_CONFIG_KEYS = {
     'global': {'name': None, 'description': None, 'public_resolver': None, 'subdomain_case': None},
     'detectors': {'active': None},
-    'timing': {'wartime_duration': None, 'peacetime_duration': None, 'benign_only_duration': None},
+    'timing': {'wartime_duration': None, 'replay_duration': None, 'dnsexfiltrator_duration': None,
+               'peacetime_duration': None, 'benign_only_duration': None},
     'allowlist': {'global_allowlist_path': None},
     'traffic': {
         'pcap_path': None,
         'benign': {'enabled': None, 'pcap': None, 'pps': None},
-        'tunnel': {'replay': None, 'pcap': None, 'pps': None, 'tunneling_domains': None,
-                   'tunnel_server_ip': None, 'expansion_factor': None},
+        'tunnel': {'replay': None, 'pcap': None, 'pcaps': None, 'pps': None, 'tunneling_domains': None,
+                   'expansion_factor': None},
     },
     'dnsexfiltrator': {'enabled': None, 'stop_on_transfer_complete': None, 'baseline': None,
                        'sweeps': None, 'profiles': None},
     'output': {'logdir': None},
+    'metrics': {'paxson': {'compressors': None}},
 }
 
 
@@ -1087,32 +1437,9 @@ def resolve_results_dir(cfg: dict) -> Path:
     return logdir if logdir.is_absolute() else (CONFIG_PATH.parent / logdir).resolve()
 
 
-# Fixed addresses from docker/docker-compose.yml.
-SERVER_NETWORK = ipaddress.ip_network("192.168.0.0/16")
+# Fixed address of the dnsexfiltrator-server container (docker/docker-compose.yml): the simulated
+# TLD forwards the DNSExfiltrator domains there.
 DNSEXFIL_SERVER_IP = "192.168.4.4"
-
-
-def validate_tunnel_server_ip(value, dnsexfil_enabled: bool) -> str:
-    """Check ``traffic.tunnel.tunnel_server_ip`` and return it as a string.
-
-    The simulated TLD forwards the routed domains to this address. It must lie
-    in ``server-network`` (192.168.0.0/16); with DNSExfiltrator it must be the
-    server container's address, or every query of the transfer goes nowhere.
-
-    Raises:
-        ValueError: If the address is invalid, outside ``server-network``, or not
-            the DNSExfiltrator server's address in DNSExfiltrator mode.
-    """
-    try:
-        ip = ipaddress.ip_address(str(value))
-    except ValueError:
-        raise ValueError(f"traffic.tunnel.tunnel_server_ip {value!r} is not an IP address") from None
-    if ip not in SERVER_NETWORK:
-        raise ValueError(f"traffic.tunnel.tunnel_server_ip {ip} must lie in {SERVER_NETWORK} (server-network)")
-    if dnsexfil_enabled and str(ip) != DNSEXFIL_SERVER_IP:
-        raise ValueError(f"traffic.tunnel.tunnel_server_ip {ip} must be {DNSEXFIL_SERVER_IP}, the address of the "
-                         "dnsexfiltrator-server container (docker/docker-compose.yml)")
-    return str(ip)
 
 
 def validate_dnsexfil_domains(configs: list) -> list:
@@ -1274,6 +1601,63 @@ def get_dnsexfiltrator_configs(cfg: dict):
     return configs
 
 
+class RunAborted(Exception):
+    """The user declined to continue at a setup prompt."""
+
+
+def missing_pcaps(cfg: dict) -> list:
+    """Return ``(label, path)`` for every pcap the run replays that does not exist on the host.
+
+    Checked: the benign pcap (``traffic.benign.enabled``) and the tunnel pcap
+    (``traffic.tunnel.replay``: every replayed tunnel pcap), all relative to
+    ``traffic.pcap_path``.
+    """
+    pcap_dir = PROJECT_ROOT / (cfg_safe_get(cfg, ['traffic', 'pcap_path']) or './pcaps')
+    wanted = []
+    if cfg_safe_get(cfg, ["traffic", "benign", "enabled"], False):
+        wanted.append(("benign", cfg_safe_get(cfg, ["traffic", "benign", "pcap"], "")))
+    try:
+        replays = get_tunnel_replays(cfg)
+    except ValueError:
+        replays = []  # reported by run_setup()
+    wanted.extend((f"tunnel ({r['name']})", r["pcap"]) for r in replays)
+    return [(label, pcap_dir / pcap) for label, pcap in wanted if pcap and not (pcap_dir / pcap).is_file()]
+
+
+def ask_yes_no(question: str) -> bool:
+    """Ask on the console; ``False`` when there is no interactive console to ask on."""
+    if not sys.stdin or not sys.stdin.isatty():
+        logger.warning("[!] No interactive console to ask on - not continuing")
+        return False
+    try:
+        answer = input(f"{question} [y/N] ")
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def confirm_missing_pcaps(cfg: dict, report: RunReport) -> None:
+    """Warn about missing pcaps (console and dashboard) and ask whether to continue.
+
+    Raises:
+        RunAborted: the user did not confirm.
+    """
+    missing = missing_pcaps(cfg)
+    if not missing:
+        return
+    for label, path in missing:
+        text = f"{label.capitalize()} pcap not found: {path}"
+        logger.warning(f"[!] WARNING: {text}")
+        report.add_warning(text)
+    logger.warning("[!] Without it the replay fails and that traffic is missing from the run")
+    set_phase("setup", "missing pcap - waiting for confirmation in the console")
+    if not ask_yes_no("[?] Continue anyway?"):
+        raise RunAborted("missing pcap: " + ", ".join(str(path) for _, path in missing))
+    logger.warning("[!] Continuing without the missing pcap(s)")
+    report.add_warning("Run continued without the missing pcap(s)")
+    set_phase("setup")
+
+
 def run_setup(cfg: dict):
     """Setup phase: validate the config, load detectors, clean state, start docker containers.
 
@@ -1291,39 +1675,42 @@ def run_setup(cfg: dict):
     report = start_run_report(cfg)
     logger.info(f"[+] Run directory: {report.dir}")
 
-    # Load timing configuration (minutes)
-    wartime_duration_config = cfg_safe_get(cfg, ["timing", "wartime_duration"], 60)
+    # Load timing configuration (minutes); None: tunnel windows run until finished.
+    wartime_duration = config_wartime_duration(cfg)
+    replay_duration = config_window_duration(cfg, "replay")
+    dnsexfil_duration = config_window_duration(cfg, "dnsexfiltrator")
     peacetime_duration_config = cfg_safe_get(cfg, ["timing", "peacetime_duration"], None)
-    
-    # Convert from minutes to seconds
-    wartime_duration = float(wartime_duration_config) * 60
-    
-    if peacetime_duration_config is None:
-        # Default to wartime_duration / 3
-        peacetime_duration = (float(wartime_duration_config) / 3) * 60
-    else:
-        peacetime_duration = float(peacetime_duration_config) * 60
 
-    # traffic.tunnel.tunneling_domains only declares the tunnel domains of the
-    # replayed pcap (the ground truth of the tunnel replay window); it is read
-    # only when traffic.tunnel.replay is set.
-    # Fail fast (before DNS configs are generated) unless every entry is an eTLD+1.
-    replay_active = bool(cfg_safe_get(cfg, ["traffic", "tunnel", "replay"], False))
-    configured_replay_domains = cfg_safe_get(cfg, ["traffic", "tunnel", "tunneling_domains"], []) or []
-    if replay_active:
-        replay_domains = normalize_tunneling_domains(configured_replay_domains)
-        if not replay_domains:
-            raise ValueError("traffic.tunnel.replay needs traffic.tunnel.tunneling_domains "
-                             "(the tunnel domains in the replayed pcap)")
+    if peacetime_duration_config is None:
+        # Default to wartime_duration / 3 (20 minutes when the windows run until finished)
+        peacetime_duration = wartime_duration / 3 if wartime_duration is not None else DEFAULT_PEACETIME_UNTIL_FINISHED
     else:
-        replay_domains = []
-        if configured_replay_domains:
-            logger.info("[i] traffic.tunnel.tunneling_domains ignored: it is only used for the tunnel pcap replay")
-    server_ip = validate_tunnel_server_ip(
-        cfg_safe_get(cfg, ['traffic', 'tunnel', 'tunnel_server_ip'], DNSEXFIL_SERVER_IP),
-        bool(cfg_safe_get(cfg, ['dnsexfiltrator', 'enabled'], False)))
+        peacetime_duration = parse_duration(peacetime_duration_config, "peacetime_duration", allow_zero=True)
+
+    # The tunneling domains of a replay only declare the tunnel domains of its
+    # pcap (the ground truth of its window); they are read only when
+    # traffic.tunnel.replay is set.
+    # Fail fast (before DNS configs are generated) unless every entry is an eTLD+1.
+    replays = get_tunnel_replays(cfg)
+    replay_active = bool(replays)
+    # Values that reach tcpreplay through a shell or the metrics: validate them before anything starts.
+    benign_pcap_name = cfg_safe_get(cfg, ["traffic", "benign", "pcap"])
+    if cfg_safe_get(cfg, ["traffic", "benign", "enabled"], False) and benign_pcap_name:
+        validate_pcap_name(benign_pcap_name, "traffic.benign.pcap")
+    parse_pps(cfg_safe_get(cfg, ["traffic", "benign", "pps"]), "traffic.benign.pps")
+    parse_pps(cfg_safe_get(cfg, ["traffic", "tunnel", "pps"]), "traffic.tunnel.pps")
+    parse_expansion_factor(cfg_safe_get(cfg, ["traffic", "tunnel", "expansion_factor"]), "traffic.tunnel.expansion_factor")
+    replay_domains = []
+    for replay in replays:
+        replay_domains += [d for d in replay["tunneling_domains"] if d not in replay_domains]
+    if not replay_active and (cfg_safe_get(cfg, ["traffic", "tunnel", "tunneling_domains"])
+                              or cfg_safe_get(cfg, ["traffic", "tunnel", "pcaps"])):
+        logger.info("[i] traffic.tunnel.tunneling_domains / pcaps ignored: they are only used for the tunnel pcap replay")
+    # The simulated TLD forwards the DNSExfiltrator domains to the server container.
+    server_ip = DNSEXFIL_SERVER_IP
     public_resolver = cfg_safe_get(cfg, ['global', 'public_resolver'], '1.1.1.1')
     subdomain_case = config_subdomain_case(cfg)  # validate before anything starts
+    config_paxson_compressors(cfg)
     global_allowlist_path = cfg_safe_get(cfg, ['allowlist', 'global_allowlist_path'])
     active_detectors_list = cfg_safe_get(cfg, ['detectors', 'active'], None)
     
@@ -1338,33 +1725,52 @@ def run_setup(cfg: dict):
     dnsexfil_configs = get_dnsexfiltrator_configs(cfg)
     # Only DNSExfiltrator domains are routed to the tunnel server (BIND configs).
     routed_domains = validate_dnsexfil_domains(dnsexfil_configs)
+    # Paxson bound: letter case must be decidable for every configuration (raises otherwise);
+    # explicit expansion factors must be numbers > 0.
+    for c in dnsexfil_configs:
+        window_case(c.get('domains') or [], subdomain_case, "dnsexfiltrator", c.get('encoding'))
+        config_expansion_factor(c)
     # Every known tunnel domain: ground truth of the replay window, peacetime and
     # benign-only warnings, tunnel marking in the live metrics.
     tunneling_domains = replay_domains + [d for d in routed_domains if d not in replay_domains]
     # Window names that are not DNSExfiltrator configurations.
-    for reserved, used in ((BENIGN_WINDOW, benign_seconds), (REPLAY_WINDOW, replay_active)):
+    for reserved, used in ((BENIGN_WINDOW, benign_seconds), *((r["name"], True) for r in replays)):
         if used and any(c['name'] == reserved for c in dnsexfil_configs):
             raise ValueError(f"DNSExfiltrator configuration name '{reserved}' is reserved")
+    for replay in replays:
+        if replay["name"] in (BENIGN_WINDOW, "wartime"):
+            raise ValueError(f"Tunnel replay name '{replay['name']}' is reserved")
     # Windows: benign-only -> tunnel replay -> DNSExfiltrator configurations;
     # a single "wartime" window when none of them is enabled.
     fallback_window = tunnel_windows and not replay_active and not dnsexfil_configs
-    report.set_planned_configs(([BENIGN_WINDOW] if benign_seconds else []) + ([REPLAY_WINDOW] if replay_active else [])
+    if wartime_duration is None and fallback_window:
+        raise ValueError(f"timing.wartime_duration: {UNTIL_FINISHED} needs a tunnel replay or DNSExfiltrator "
+                         "(a window for a tool started by hand has nothing to finish); set it in minutes")
+    if (dnsexfil_duration is None and dnsexfil_configs
+            and cfg_safe_get(cfg, ['dnsexfiltrator', 'stop_on_transfer_complete'], True) is False):
+        raise ValueError(f"timing.dnsexfiltrator_duration: {UNTIL_FINISHED} ends DNSExfiltrator windows when the file "
+                         "has arrived; it cannot be combined with dnsexfiltrator.stop_on_transfer_complete: false")
+    report.set_planned_configs(([BENIGN_WINDOW] if benign_seconds else []) + [r["name"] for r in replays]
                                + [c['name'] for c in dnsexfil_configs] + (["wartime"] if fallback_window else []))
     benign_group = [{"name": BENIGN_WINDOW, "group": "Benign-only", "kind": "benign_only",
                      "parameter": None, "value": None}] if benign_seconds else []
-    replay_group = [{"name": REPLAY_WINDOW, "group": "Tunnel replay", "kind": "replay",
-                     "parameter": None, "value": None}] if replay_active else []
+    replay_group = [{"name": r["name"], "group": "Tunnel replay", "kind": "replay",
+                     "parameter": "pcap", "value": r["pcap"]} for r in replays]
     report.update(mode="tunnel" if tunnel_windows else "benign_only", config_groups=benign_group + replay_group + [
         {"name": c['name'], "group": c.get('_group', 'Baseline'), "kind": c.get('_kind', 'baseline'),
          "parameter": c.get('_parameter'), "value": c.get('_value')}
         for c in dnsexfil_configs
     ])
-    report.update(timing={"wartime_duration": wartime_duration, "peacetime_duration": peacetime_duration,
+    report.update(timing={"wartime_duration": wartime_duration, "replay_duration": replay_duration,
+                          "dnsexfiltrator_duration": dnsexfil_duration, "peacetime_duration": peacetime_duration,
                           "benign_only_duration": benign_seconds})
     
     # Calculate total estimated duration (upper bound: every window runs to its timer)
-    tunnel_window_count = int(replay_active) + len(dnsexfil_configs) + int(fallback_window)
-    total_estimated_duration = peacetime_duration + benign_seconds + wartime_duration * tunnel_window_count
+    tunnel_window_count = len(replays) + len(dnsexfil_configs) + int(fallback_window)
+    window_lengths = ([replay_duration] * len(replays) + [dnsexfil_duration] * len(dnsexfil_configs)
+                      + [wartime_duration] * int(fallback_window))
+    total_estimated_duration = (peacetime_duration + benign_seconds + sum(window_lengths)
+                                if None not in window_lengths else None)
     
     banner("EXPERIMENT SETUP")
     logger.info(f"[+] Experiment: {cfg_safe_get(cfg, ['global', 'name'], '')}")
@@ -1376,15 +1782,25 @@ def run_setup(cfg: dict):
         if not cfg_safe_get(cfg, ["traffic", "benign", "enabled"], False):
             logger.warning("[!] Benign-only window without benign replay: only external DNS traffic is evaluated")
     
-    if tunnel_window_count:
-        logger.info(f"[+] Wartime Duration (per window): {format_duration(wartime_duration)}")
-    if replay_active:
-        logger.info(f"[+] Tunnel replay window: {cfg_safe_get(cfg, ['traffic', 'tunnel', 'pcap'], '')} "
-                    f"(tunneling domains: {', '.join(replay_domains)})")
+    if replays:
+        logger.info(f"[+] Replay window duration: {format_duration(replay_duration)}"
+                    + (" (until the pcap has been replayed)" if replay_duration is None else ""))
+    if dnsexfil_configs:
+        logger.info(f"[+] DNSExfiltrator window duration: {format_duration(dnsexfil_duration)}"
+                    + (" (until the file has arrived)" if dnsexfil_duration is None
+                       else " (upper bound)" if cfg_safe_get(cfg, ['dnsexfiltrator', 'stop_on_transfer_complete'], True)
+                       else ""))
+    if fallback_window:
+        logger.info(f"[+] Wartime Duration: {format_duration(wartime_duration)}")
+    for replay in replays:
+        logger.info(f"[+] Tunnel replay window {replay['name']}: {replay['pcap']} "
+                    f"(tunneling domains: {', '.join(replay['tunneling_domains'])})")
     if dnsexfil_configs:
         logger.info(f"[+] Number of DNSExfiltrator configs: {len(dnsexfil_configs)}")
     
-    logger.info(f"[+] Total Estimated Duration: {format_duration(total_estimated_duration)}")
+    logger.info(f"[+] Total Estimated Duration: {format_duration(total_estimated_duration)}"
+                if total_estimated_duration is not None
+                else "[+] Total Estimated Duration: unknown (tunnel windows run until finished)")
     logger.info("="*60)
 
     # Load the detectors and the global allowlist now, so a missing detector or
@@ -1393,6 +1809,8 @@ def run_setup(cfg: dict):
     active_detectors = load_detectors(DETECTOR_PATH, active_detectors_list)
     logger.info(f"\n{len(active_detectors)} detectors loaded: {[type(d).__name__ for d in active_detectors]}\n")
     global_allowlist = load_global_allowlist(global_allowlist_path, base_dir=CONFIG_PATH.parent)
+    # Last check before containers are touched: it may wait for the user.
+    confirm_missing_pcaps(cfg, report)
 
     results_file = report.config_file("wartime")
     
@@ -1512,6 +1930,9 @@ def _short_list(items, limit: int = 5) -> str:
 
 STOP_REASON_LABELS = {
     "transfer_complete": "ended: transfer complete",
+    "replay_complete": "ended: tunnel pcap replayed",
+    "replay_ended": "ended: tunnel replay exited without statistics",
+    "client_exited": "ended: DNSExfiltrator client exited (transfer incomplete)",
     "all_detected": "ended: all tunnels detected",
     "timer": "ended: timer",
     "log_ended": "ended: log ended",
@@ -1643,11 +2064,17 @@ def run_wartime_phase(
     if not benign_seconds:
         banner("WARTIME PHASE")
 
-    tunneling_enabled = bool(cfg_safe_get(cfg, ["traffic", "tunnel", "replay"], False))
-    tunneling_pcap = cfg_safe_get(cfg, ["traffic", "tunnel", "pcap"], "")
+    replays = get_tunnel_replays(cfg)
+    tunneling_enabled = bool(replays)
+    # Windows without their own tunnel pcap record the configured replays.
+    tunneling_pcap = ", ".join(r["pcap"] for r in replays)
     tunneling_pps = cfg_safe_get(cfg, ["traffic", "tunnel", "pps"])
     dnsexfil_enabled = cfg_safe_get(cfg, ['dnsexfiltrator', 'enabled'], False)
-    stop_on_transfer = bool(cfg_safe_get(cfg, ['dnsexfiltrator', 'stop_on_transfer_complete'], True))
+    # Window lengths per kind (None: until finished), see config_window_duration().
+    replay_duration = config_window_duration(cfg, "replay")
+    dnsexfil_duration = config_window_duration(cfg, "dnsexfiltrator")
+    # Until finished: DNSExfiltrator windows always end when the file has arrived.
+    stop_on_transfer = dnsexfil_duration is None or bool(cfg_safe_get(cfg, ['dnsexfiltrator', 'stop_on_transfer_complete'], True))
 
     all_results = results_sink if results_sink is not None else []
 
@@ -1677,28 +2104,34 @@ def run_wartime_phase(
     # DNSExfiltrator configurations. Without any of them a single "wartime"
     # window runs (tunnel traffic from a tool started by hand, no ground truth).
     replay_window = tunneling_enabled
-    replay_domains_set = ({normalize_name(d) for d in normalize_tunneling_domains(
-        cfg_safe_get(cfg, ["traffic", "tunnel", "tunneling_domains"], []))} if replay_window else set())
     dnsexfil_window_count = len(dnsexfil_configs) if dnsexfil_enabled and dnsexfil_configs else 0
     fallback_window = tunnel_windows and not replay_window and not dnsexfil_window_count
     # Window numbering for the dashboard.
     index_offset = 1 if benign_seconds else 0
-    total_windows = index_offset + int(replay_window) + dnsexfil_window_count + int(fallback_window)
+    total_windows = index_offset + len(replays) + dnsexfil_window_count + int(fallback_window)
 
     def run_single_window(name: str, duration: float, window_file: Path, benign: bool,
-                          log_offset: int, index: int, ground_truth: set, tunnel_pcap: bool = False):
+                          log_offset: int, index: int, ground_truth: set, replay: dict = None):
         """Run and save one window outside the DNSExfiltrator loop.
 
         Used for the benign-only window (``benign``: no tunnel traffic, every
-        alarm is a false positive), the tunnel pcap replay window
-        (``tunnel_pcap``: the tunnel replay starts and stops with the window)
-        and the fallback wartime window. All see the same benign segment.
-        ``ground_truth`` holds the window's tunneling domains.
+        alarm is a false positive), a tunnel pcap replay window (``replay``,
+        see ``get_tunnel_replays()``: its pcap starts and stops with the
+        window) and the fallback wartime window. All see the same benign
+        segment. ``ground_truth`` holds the window's tunneling domains.
         """
+        tunnel_pcap = replay is not None
+        pcap = replay["pcap"] if tunnel_pcap else tunneling_pcap
+        pps = replay["pps"] if tunnel_pcap else tunneling_pps
+        factor = (replay["expansion_factor"] if tunnel_pcap
+                  else parse_expansion_factor(cfg_safe_get(cfg, ['traffic', 'tunnel', 'expansion_factor']),
+                                              "traffic.tunnel.expansion_factor"))
         if benign:
             logger.info(f"[+] Benign-only window started (no tunnel traffic): running for {format_duration(duration)}...")
         elif tunnel_pcap:
-            logger.info(f"[+] Tunnel replay window started ({tunneling_pcap}): running for {format_duration(duration)}...")
+            logger.info(f"[+] Tunnel replay window {name} started ({pcap}): "
+                        + ("running until the pcap has been replayed..." if duration is None
+                           else f"running for {format_duration(duration)}..."))
         else:
             logger.info(f"[+] Wartime started: Running for {format_duration(duration)}...")
         set_phase("wartime", "benign only" if benign else "tunnel replay" if tunnel_pcap else "")
@@ -1708,18 +2141,22 @@ def run_wartime_phase(
 
         RUN_CONTROL.open_window()
         war_timer = PhaseTimer(wartime_stop_event, duration).start()
+        # Until finished: a replay window ends once its pcap has been replayed.
+        until_finished = tunnel_pcap and duration is None
+        clear_window_finish()
         REPORT.update(current={"name": name, "index": index, "total": total_windows,
                                "started": datetime.now().isoformat(timespec="seconds"),
                                "window_started": datetime.now().isoformat(timespec="seconds"),
                                **({"parameters": {"traffic": "benign only (no tunnel)"}} if benign else
-                                  {"parameters": {"pcap": tunneling_pcap, "pps": tunneling_pps or "original timing",
+                                  {"parameters": {"pcap": pcap, "pps": pps or "original timing",
                                                   "tunneling_domains": sorted(ground_truth)}} if tunnel_pcap else {})})
 
         # Start benign for this window, from the wartime segment start, and the
         # tunnel pcap from its first packet (stopped with the window).
         start_background_replays()
         if tunnel_pcap:
-            managed_replay_start("tunnel", tunneling_pcap, tunneling_pps)
+            managed_replay_start("tunnel", pcap, pps)
+        replay_watcher = replay_end_watcher(pcap).start() if until_finished else None
         window_start = datetime.now()
 
         # Run the window (blocks until its stop event is set or all tunnels are
@@ -1727,11 +2164,16 @@ def run_wartime_phase(
         try:
             results, logcount, tunnel_count, seen_tunnels, window_domains, counts = run_wartime(
                 active_detectors, window_log_generator, ground_truth, global_allowlist,
-                expansion_factor=float(cfg_safe_get(cfg, ['traffic', 'tunnel', 'expansion_factor'], 1) or 1),
+                expansion_factor=factor,
                 subdomain_case=config_subdomain_case(cfg),
+                paxson=paxson_window_for(cfg, ground_truth, "replay" if tunnel_pcap else "other"),
+                transfer_event=transfer_complete_event if until_finished else None,
+                stop_when_all_detected=not until_finished,
             )
         finally:
             war_timer.cancel()
+            if replay_watcher:
+                replay_watcher.cancel()
             RUN_CONTROL.close_window()
             managed_replay_stop_all()
         set_current()
@@ -1767,8 +2209,8 @@ def run_wartime_phase(
             peacetime_duration=peacetime_duration,
             tunneling_domains_set=ground_truth,
             tunneling_enabled=tunnel_pcap,
-            tunneling_pcap=tunneling_pcap,
-            tunneling_pps=tunneling_pps,
+            tunneling_pcap=pcap,
+            tunneling_pps=pps,
             server_ip=server_ip,
             public_resolver=public_resolver,
             cfg=cfg,
@@ -1804,17 +2246,24 @@ def run_wartime_phase(
             return alldomains, all_results
         banner("WARTIME PHASE")
 
-    # Tunnel pcap replay (optional): its own window after the benign-only window
-    # and before the DNSExfiltrator configurations. Each window reads the log
-    # from its own start offset (the log is never truncated while the collector
-    # writes to it).
-    if replay_window:
+    # Tunnel pcap replays (optional): one window per pcap, after the benign-only
+    # window and before the DNSExfiltrator configurations. Each window reads the
+    # log from its own start offset (the log is never truncated while the
+    # collector writes to it).
+    for replay_idx, replay in enumerate(replays):
         if RUN_CONTROL.stop_requested.is_set():
-            save_status_result(cfg, REPLAY_WINDOW, "skipped", USER_END_REASONS["user_stop"])
+            save_status_result(cfg, replay["name"], "skipped", USER_END_REASONS["user_stop"])
         else:
-            run_single_window(REPLAY_WINDOW, wartime_duration, get_report(cfg).config_file(REPLAY_WINDOW),
-                              False, log_end_offset(LOGFILE), index_offset + 1, replay_domains_set,
-                              tunnel_pcap=True)
+            # The first replay continues from peacetime (and the benign-only
+            # window); every further one starts from a reset detector, as the
+            # DNSExfiltrator configurations do, so one tunnel's traffic cannot
+            # influence the next (allowlists are kept).
+            if replay_idx:
+                for detector in active_detectors:
+                    detector.reset()
+            run_single_window(replay["name"], replay_duration, get_report(cfg).config_file(replay["name"]),
+                              False, log_end_offset(LOGFILE), index_offset + 1,
+                              {normalize_name(d) for d in replay["tunneling_domains"]}, replay=replay)
         index_offset += 1
 
     # Configurations requested by the user; each one gets a results file,
@@ -1961,7 +2410,9 @@ def run_wartime_phase(
                                    dnsexfil_config=skipped)
         else:
             logger.info(f"[+] Running {len(dnsexfil_configs)} DNSExfiltrator configurations sequentially")
-            logger.info("[+] Windows end early once the file has arrived" if stop_on_transfer
+            logger.info("[+] Windows run until the file has arrived (or the client exits without it)"
+                        if dnsexfil_duration is None
+                        else "[+] Windows end early once the file has arrived" if stop_on_transfer
                         else "[+] Windows run their full duration (stop_on_transfer_complete: false)")
             
             # Prepare directories
@@ -2100,9 +2551,9 @@ def run_wartime_phase(
             # one-shot client, so benign traffic overlaps the
             # exfiltration instead of following it.
             RUN_CONTROL.open_window()
-            war_timer = PhaseTimer(wartime_stop_event, wartime_duration).start()
+            war_timer = PhaseTimer(wartime_stop_event, dnsexfil_duration).start()
             set_current(window_started=datetime.now().isoformat(timespec="seconds"))
-            transfer_complete_event.clear()
+            clear_window_finish()
             transfer_watcher = (
                 TransferWatcher(SERVER_LOG, server_log_offset, transfer_complete_event).start()
                 if stop_on_transfer else None
@@ -2280,6 +2731,8 @@ def run_wartime_phase(
                 continue
 
             logger.info("[+] DNSExfiltrator server and client started; tunnel traffic reached the resolver")
+            # Until finished: also end the window if the client gives up without the transfer completing.
+            client_watcher = client_end_watcher().start() if dnsexfil_duration is None else None
             
             # Start every configuration from a clean detector state: alarms,
             # counters, runtime and leakage of earlier configs must not carry
@@ -2287,7 +2740,9 @@ def run_wartime_phase(
             for detector in active_detectors:
                 detector.reset()
 
-            logger.info(f"[+] Wartime started for config {config_name}: Running for {format_duration(wartime_duration)}...")
+            logger.info(f"[+] Wartime started for config {config_name}: "
+                        + ("running until the file has arrived..." if dnsexfil_duration is None
+                           else f"Running for {format_duration(dnsexfil_duration)}..."))
 
             # Run wartime detection for this specific configuration with clean state
             try:
@@ -2297,12 +2752,17 @@ def run_wartime_phase(
                     transfer_event=transfer_complete_event if stop_on_transfer else None,
                     payload=exfil_payload_for(config),
                     subdomain_case=config_subdomain_case(cfg),
+                    paxson=paxson_window_for(cfg, config_tunneling_domains_set, "dnsexfiltrator",
+                                             config.get('encoding')),
+                    stop_when_all_detected=dnsexfil_duration is not None,
                 )
             finally:
                 war_timer.cancel()
                 RUN_CONTROL.close_window()
                 if transfer_watcher:
                     transfer_watcher.cancel()
+                if client_watcher:
+                    client_watcher.cancel()
                 # Stop this window's background replay so the next config starts
                 # it again from the same segment packet.
                 managed_replay_stop_all()
@@ -2319,7 +2779,7 @@ def run_wartime_phase(
             all_seen_domains.update(config_alldomains)
             
             # Show results for this configuration
-            show_results(results, config_name=config_name, wartime_duration=wartime_duration,
+            show_results(results, config_name=config_name, wartime_duration=dnsexfil_duration,
                          stop_reason=counts.get("stop_reason"))
             
             # Build metadata and save results for this configuration
@@ -2356,7 +2816,7 @@ def run_wartime_phase(
                 alldomains=config_alldomains,
                 start_timestamp=config_start_timestamp,
                 end_timestamp=config_end_timestamp,
-                wartime_duration=wartime_duration,
+                wartime_duration=dnsexfil_duration,
                 peacetime_duration=peacetime_duration,
                 tunneling_domains_set=config_tunneling_domains_set,
                 tunneling_enabled=tunneling_enabled,
@@ -2566,6 +3026,11 @@ def main():
         )
         run_status, run_reason = (("interrupted", "stopped from the dashboard")
                                   if RUN_CONTROL.stop_requested.is_set() else ("completed", ""))
+
+    except RunAborted as e:
+        logger.warning(f"[!] Run aborted: {e}")
+        run_status, run_reason = "failed", f"aborted: {e}"
+        record_unstarted_windows(cfg, f"not run: the run was aborted ({e})", dnsexfil_configs)
 
     except KeyboardInterrupt:
         logger.info("\n[!] Interrupted by user - shutting down...")

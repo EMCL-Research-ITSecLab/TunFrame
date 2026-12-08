@@ -74,6 +74,8 @@ class Detector(ABC):
         self.allowlisted_tunnel_lv_up = 0
         self.allowlisted_tunnel_lv_down = 0
         self.alarms = set()
+        # Domains flagged by the malformed-name rule (non-DNS characters), not by detect().
+        self.rule_alarms = set()
         if clear_allowlist:
             self.allowlist = set()
         if reset_state:
@@ -126,6 +128,22 @@ class Detector(ABC):
         if len(self.alarms) > alarm_count_pre:
             color = "\033[92m" if istunnel else "\033[91m"
             logger.info(f"\n{self.__class__.__name__}: Added {color}{domain}\033[0m to alarms")
+
+    def flag_malformed(self, domain: str) -> bool:
+        """Alarm on ``domain`` because one of its query names has non-DNS characters.
+
+        The malformed-name rule of the wartime loop (``run_wartime``): such
+        lines never reach ``detect()``, but every detector counts as having
+        flagged their registered domain. Allowlisted domains never alarm.
+
+        Returns:
+            bool: True if the domain was newly flagged.
+        """
+        if not domain or domain in self.allowlist or domain in self.alarms:
+            return False
+        self.alarms.add(domain)
+        self.rule_alarms.add(domain)
+        return True
 
     def evaluate(self, tunneling_domains: set, all_domains: set, total_loglines: int, tunneling_queries: int,
                  global_allowlist: set, tunneling_responses: int = 0, expansion_factor: float = 1.0) -> dict:
@@ -234,6 +252,9 @@ class Detector(ABC):
             "false_negatives_list": list(fn),
             "tunneling_domains": list(tunneling_domains),
             "unique_allowlist": list(self.allowlist - global_allowlist),
+            # Alarms raised by the malformed-name rule instead of detect() (part of alarms_raised).
+            "rule_alarms": sorted(self.rule_alarms - self.allowlist),
+            "rule_alarm_count": len(self.rule_alarms - self.allowlist),
             # Performance metrics
             "runtime": runtime,
             "avg_process_time_ms": avg_process_time * 1000,
