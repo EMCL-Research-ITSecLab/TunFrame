@@ -11,12 +11,15 @@ class RealTrafficDNS(Detector):
         self.first_day=True
         self.group_counts=dict(classified=0,curation_dropped=0,capacity_dropped=0,invalid_events=0,partial_day=0)
 
-    def reset(self):
-        super().reset();self.groups.clear();self.invalid.clear();self.day=None
+    def on_phase_reset(self):
+        self.groups.clear();self.invalid.clear();self.day=None
         self.first_day=True
-        self.group_counts={key:0 for key in self.group_counts}
 
-    def _finalize(self,partial=False):
+    def reset(self, clear_allowlist=False, reset_state=True):
+        super().reset(clear_allowlist=clear_allowlist, reset_state=reset_state)
+        self.group_counts=dict(classified=0,curation_dropped=0,capacity_dropped=0,invalid_events=0,partial_day=0)
+
+    def _finalize(self,partial=False,clear=True):
         for key,names in self.groups.items():
             if key in self.invalid:continue
             group=curate(names)
@@ -27,7 +30,7 @@ class RealTrafficDNS(Detector):
             # CNN is majority voting: ties are benign; RF threshold is separate.
             malicious=scores['cnn']>.5 if VARIANT=='cnn' else scores[VARIANT]>=THRESHOLD
             if malicious:self.alarms.add(key[0])
-        self.groups.clear();self.invalid.clear()
+        if clear:self.groups.clear();self.invalid.clear()
 
     def detect(self,logline):
         if logline.get('dns',{}).get('flags',{}).get('qr'):return
@@ -53,7 +56,7 @@ class RealTrafficDNS(Detector):
     def evaluate(self,*args,**kwargs):
         # The original benchmark calls evaluate at its cutoff, not necessarily
         # UTC midnight. Explicitly record these partial-day decisions.
-        self._finalize(partial=True)
+        self._finalize(partial=True,clear=False)
         result=super().evaluate(*args,**kwargs)
         result.update(group_statistics=dict(self.group_counts),model_variant=VARIANT,
                       decision_unit='registered_domain_client_UTC_day',

@@ -3,17 +3,14 @@ from collections import Counter
 from datetime import datetime,timezone
 import math
 from os.path import commonprefix
-from urllib.parse import SplitResult
-import tldextract
-
-_suffixes=tldextract.TLDExtract(suffix_list_urls=(),cache_dir=None)
+from detection.detector_base.feature_extraction import registered_domain
 FEATURES=('mean_length','mean_unique_characters','mean_label_count','mean_gini',
           'mean_classification_error','mean_digits','mean_repeat_ratio','mean_cnn_probability',
           'mean_normalized_entropy','concatenated_normalized_entropy','unique_prefixes','group_size')
 
 
 def domain(name):
-    return _suffixes.extract_urllib(SplitResult('',name.rstrip('.'),'','','')).top_domain_under_public_suffix.lower()
+    return registered_domain(name)
 
 
 def group_key(name,client,timestamp):

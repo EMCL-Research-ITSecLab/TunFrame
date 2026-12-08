@@ -32,3 +32,5 @@ both classes; the paper explicitly specifies this for malicious SLDs only.
 RF+CNN uses CNN probabilities fitted on training groups; neither model fits
 held-out data. Saved scores are verified after reload. Proxy results do not
 reproduce Table III or the paper’s real-traffic false-positive rates.
+
+Framework metric-only resets preserve day/group context; full resets clear it. Cutoff evaluation scores partial groups without discarding context needed by the next phase; counters reset per window.
