@@ -91,33 +91,24 @@ frequency in the training split.
 
 ## Reference benchmark results
 
-The reference bundle used the service-classification training procedure.
-The recipe retained FTP, SMTP, HTTP, and SSH from the local
-`UNSW-NB15_1.csv`. It dropped endpoint addresses and ports, timestamps,
-protocol and state fields, and the generic intrusion labels before cleaning.
-That produced 106,906 rows for a stratified 80/20 split with seed 42. The MLP
-used 100 SGD epochs and a 0.5 threshold. MinMax scaling and feature selection
-were fitted on the training split. The CSV comparison reused the saved weights,
-scaler, and threshold.
+The bundled model was trained on `combined_multiclass.csv`. Cleaning left
+177,277 flows for FTP, SMTP, HTTP, and SSH. A stratified split with seed 42
+assigned 141,821 rows to training and 35,456 to the holdout. The trainer fit
+MinMax scaling and feature selection on the training split and used 100 SGD
+epochs and a 0.5 decision threshold.
 
-| Data | Rows | Exact-match accuracy | Top-scoring service accuracy | Macro F1 |
-| --- | ---: | ---: | ---: | ---: |
-| Original training split | 85,524 | 85.27% | 96.42% | 74.22% |
-| Original holdout | 21,382 | 85.34% | 96.53% | 74.26% |
-| `combined_multiclass.csv`, same cleanup | 177,277 | 86.20% | 96.79% | 74.51% |
-| Combined CSV, excluding matching first-shard flows | 70,371 | 87.59% | 97.32% | 74.95% |
+| Model | Accuracy | Precision | Recall | F1 | AUC |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| TunFrame `l2r_mlp.pkl` on the combined CSV holdout | 86.23% | 74.50% | 74.54% | 74.52% | 98.55% |
+| Authors' L2R-MLP, as reported | 99.46% | 97.00% | 99.95% | 97.00% | 89.00% |
 
-Exact match checks all four thresholded outputs. Top-score accuracy uses the
-single highest-scoring service. The difference matters for SSH. At 0.5, the
-model detected 3 of 2,916 SSH flows in the original holdout and 10 of 23,272 in
-the cleaned combined CSV.
+TunFrame accuracy requires an exact match across all four thresholded service
+outputs. Precision, recall, F1, and ROC AUC are macro averages across those
+services. The authors report their figures on a different curated subset and
+evaluation procedure. [Published paper](https://www.sciencedirect.com/science/article/pii/S2666764924000560)
 
-The combined CSV is an overlapping evaluation. Normalizing `Stime` to Unix
-seconds identified 699,934 records matching the original shard on flow keys
-and model features. After excluding those matches, 58,263 of the remaining
-70,371 scored rows still shared a scaled input vector with a training row.
-The original random holdout also shared 20,140 of 21,382 input vectors with
-training. Exact-match accuracy on its 1,242 unseen input vectors was 74.56%.
+The bundled model assigned the SSH label to zero of the 4,654 SSH flows in the
+holdout at the saved 0.5 threshold.
 
 ### Dataset and preprocessing issues
 
@@ -133,19 +124,22 @@ training. Exact-match accuracy on its 1,242 unseen input vectors was 74.56%.
   model's strict missing-value behavior.
 - Among the 177,277 cleaned rows, one was outside the training MinMax bounds.
   Clipping inputs to the training range produced the same scores.
-- The CSV supplies service names and general intrusion categories. On the
-  186,511 DNS flows labeled benign with all required inputs, 186,507 triggered
-  an alarm. The bundle predicts services and is unsuitable for DNS tunnel
-  alerting. A tunnel benchmark needs explicit benign and tunneled DNS labels
-  and a holdout split by capture.
+- The combined CSV includes 699,934 records that matched the first raw UNSW
+  shard on flow keys and model features after timestamp normalization. In
+  the earlier first-shard experiment, 20,140 of 21,382 holdout input vectors
+  also appeared in training.
+- The CSV supplies service names and general intrusion categories. In the
+  earlier first-shard experiment, 186,507 of 186,511 scoreable benign DNS
+  flows in the combined CSV triggered an alarm. The current bundle also
+  predicts services. A tunnel benchmark needs explicit benign and tunneled
+  DNS labels and a holdout split by capture.
 
 ### Gap to the paper
 
-The paper reports 99.46% accuracy, 13.26 percentage points above the
-combined-CSV exact-match score. That subtraction compares different
-evaluations. The authors describe about 46,000 curated rows and a DNS-related
-filtering step. Reproduction requires the filter or row list, the mapping from
-DNS tunnel ground truth to the four service targets, the L2-based Random
+The reported accuracy is 13.23 percentage points above TunFrame's holdout
+exact-match score. The authors describe about 46,000 curated rows and a
+DNS-related filtering step. Reproduction requires the filter or row list, the
+mapping from DNS tunnel ground truth to the four service targets, the L2-based Random
 Forest importance calculation, and the original evaluation split and metric
 definitions. [Author manuscript](https://www.researchgate.net/publication/385795004_L2R-MLP_A_Multilabel_Classification_Scheme_for_the_Detection_of_DNS_Tunneling) ·
 [UNSW-NB15 dataset page](https://research.unsw.edu.au/projects/unsw-nb15-dataset)
@@ -154,8 +148,8 @@ definitions. [Author manuscript](https://www.researchgate.net/publication/385795
 
 TunFrame discovers `L2RMLPDetector` automatically. It loads the service
 benchmark at `model/l2r_mlp.pkl` by default and treats its positive service
-outputs as alarms. The [benign DNS check](#dataset-and-preprocessing-issues)
-shows why these alarms are unsuitable for DNS tunnel detection.
+outputs as alarms. The [dataset and preprocessing issues](#dataset-and-preprocessing-issues)
+describe the evidence needed to evaluate those alarms for tunnel detection.
 
 Select a different bundle via the model path override.
 
