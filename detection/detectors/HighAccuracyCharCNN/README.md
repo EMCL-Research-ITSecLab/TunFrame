@@ -27,3 +27,5 @@ Unspecified choices: printable ASCII preserving case, 256 filters, 1,024 dense
 units, Adam .001 and training seed/epochs. Widths follow the small Char-CNN
 cited by the paper. The LSTM/GRU language-model comparisons are not implemented
 or claimed. Saved-model probabilities and query-only adapter behavior agree.
+
+Alarm keys use the framework’s canonical registered-domain helper. The fitted checkpoint survives framework phase resets.
