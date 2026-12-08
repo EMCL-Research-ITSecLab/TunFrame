@@ -7,4 +7,4 @@ lightgbm==4.6.0
 xgboost==3.4.1
 catboost==1.2.10
 matplotlib==3.11.1
-tldextract==5.3.2
+tldextract==5.4.0

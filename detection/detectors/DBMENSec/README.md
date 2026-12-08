@@ -37,3 +37,5 @@ Framework selection: `DBMENSec`. Events must carry all features in the top-level
 than produce invalid benchmark scores. Positive packets raise domain alarms;
 framework domain metrics differ from the paper's packet metrics. Override the
 model location with `DBMENSEC_MODEL_DIR`.
+
+The adapter follows the framework reset flags and canonical domain keys. It still requires a trained model and explicitly supplied Table 2 features; ordinary collector input remains unsupported.
