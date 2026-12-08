@@ -1,0 +1,18 @@
+RT-MD upstream: https://github.com/kxxt/rt-md
+Revision: 50f5d900bd121e57ce2797119e7337fceccc3d5f
+License: GPL-3.0; see LICENSE. Original authors retain their copyright.
+
+The following native sources are copied byte-for-byte from that revision:
+  src/method/bfcms.rs, src/cache.rs, src/algo/salt.rs, src/domain.rs,
+  src/allowlist.rs, src/allowlist/plain.rs, src/allowlist/dynamic.rs.
+The files under psl/ and allowlist/ also retain the original bytes.
+
+native/src/lib.rs provides only the subset of upstream interfaces needed by
+these modules. native/src/main.rs is the new TunFrame protocol adapter.
+No changes were made to the upstream detection algorithm.
+
+native/vendor/publicsuffix is the authors' patched publicsuffix crate,
+retaining its MIT and Apache licenses. psl/public_suffix_list.dat retains its
+Mozilla Public License header. Other Rust dependencies retain their respective
+licenses and are pinned by native/Cargo.lock. Python adapter code and native
+bridge code in this directory are distributed under GPL-3.0.
