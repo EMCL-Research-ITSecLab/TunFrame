@@ -45,3 +45,5 @@ The local 10-epoch run used 8,000 balanced pairs; held-out counts were
 TP=1,318, FP=4, TN=1,329, FN=16 (99.25% accuracy). Saved-model reload and
 collector/PCAP parity checks passed. There are 323 distinct encoded contents
 shared by training and testing; these results do not verify the paper's scores.
+
+The framework reset flags preserve pending query/response pairs when `reset_state=False`; counters reset per window. Full resets clear the pending pairs.

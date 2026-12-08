@@ -3,11 +3,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
 import math
-from urllib.parse import SplitResult
-
-import tldextract
-
-_suffixes = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None)
+from detection.detector_base.feature_extraction import registered_domain as _registered_domain
 STATISTICS = ('query_payload_length', 'response_payload_length', 'mean_answer_ttl',
               'answers_per_question', 'response_delay_seconds', 'upload_download_ratio')
 # 38 specified characters + shared padding/unknown ID = 39 entries, indices 0..38.
@@ -15,7 +11,7 @@ ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyz_\t'
 
 
 def registered_domain(name):
-    return _suffixes.extract_urllib(SplitResult('', name.rstrip('.'), '', '', '')).top_domain_under_public_suffix.lower()
+    return _registered_domain(name)
 
 
 def content(questions, answers):
