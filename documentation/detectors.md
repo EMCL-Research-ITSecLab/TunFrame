@@ -43,6 +43,19 @@ For every line that is evaluated normally, per detector:
 2. If the detector has **already flagged** the domain in the current phase, `detect()` is not called either; the decision for that domain is final (counted as `alarmed_lines_skipped`).
 3. Otherwise `detect()` runs and its time is measured.
 
+### RT-MD adapter
+
+The optional [RTMD plugin](../detection/detectors/RTMD/README.md) runs the authors'
+Rust host-centric detector through a synchronous worker. Build the native worker
+and install the original Tranco resource before selecting `RTMD` in
+`detectors.active`. It requires no trained model. Top-K attribution domains are
+projected to the framework's registered-domain keys; `native_host_alerts` retains
+the host decisions and native attribution. Reverse-network keys that cannot be
+projected remain visible there. Existing allowlist, malformed-name and
+already-alarmed-domain rules still apply. Metric-only resets preserve native
+state; full phase resets clear it. See the plugin README for its published
+operating point and preserved paper/code differences.
+
 ## Lifecycle
 
 | Moment | What happens to each detector |
