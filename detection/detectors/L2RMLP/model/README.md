@@ -1,8 +1,6 @@
-The generated `l2r_mlp.pkl` model is written here by default.
+The detector loads [l2r_mlp.pkl](l2r_mlp.pkl) here by default. The bundle
+contains the latest UNSW-NB15 service-classification benchmark.
 
-Model artifacts are intentionally not committed. Train one with:
-
-```bash
-python -m detection.detectors.L2RMLP.train --data-path /path/to/data
-```
+See the [detector README](../README.md) for native bundle loading, training
+commands, benchmark results, and alert limitations.
 

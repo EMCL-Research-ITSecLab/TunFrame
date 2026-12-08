@@ -1,6 +1,6 @@
 training:
   # May be a CSV file or a directory containing UNSW-NB15 CSV files.
-  data_path: /absolute/path/to/UNSW-NB15
+  data_path: /path/to/UNSW-NB15/UNSW-NB15_1.csv
   output_path: detection/detectors/L2RMLP/model/l2r_mlp.pkl
 
   service_column: service
@@ -17,6 +17,8 @@ training:
   learning_rate: 0.01
   l2_lambda: 0.0001
   optimizer: sgd
+  # Optional class weighting based on the training split.
+  positive_weight: none
   threshold: 0.5
   device: auto
 

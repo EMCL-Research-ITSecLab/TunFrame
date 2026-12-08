@@ -22,7 +22,7 @@ def save_bundle(
     output_labels: list[str],
     threshold: float,
     training_config: dict[str, Any],
-    metrics: dict[str, float],
+    metrics: dict[str, Any],
     metadata: dict[str, Any] | None = None,
 ) -> Path:
     """Save a self-contained pickle without pickling the nn.Module itself."""
