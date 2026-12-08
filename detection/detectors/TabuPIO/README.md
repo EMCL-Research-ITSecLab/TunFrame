@@ -27,3 +27,5 @@ Category encoding and tuning details include documented reconstruction choices.
 The saved model accepts unscaled numeric **flow features** in classifier-only
 mode. It is not the default packet-collector model configured in `config.py`.
 Optimizer discovery and the hybrid packet-length layer remain unverified.
+
+The adapter follows the framework reset flags; decision logs reset per window while the fitted model is retained.

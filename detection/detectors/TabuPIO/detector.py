@@ -37,8 +37,8 @@ class TabuPIO(Detector):
         if self.variant != 'classifier_only' and self.length_layer not in ('dns','ip','frame'):
             raise ValueError('Length-based modes require explicit dns/ip/frame length layer')
 
-    def reset(self):
-        super().reset()
+    def reset(self, clear_allowlist=False, reset_state=True):
+        super().reset(clear_allowlist=clear_allowlist, reset_state=reset_state)
         self.event_predictions = []
 
     def detect(self, logline):
