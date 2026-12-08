@@ -1,5 +1,8 @@
 pandas
 joblib
+numpy
+scikit-learn
+torch
 Levenshtein
 jellyfish
 mmh3
