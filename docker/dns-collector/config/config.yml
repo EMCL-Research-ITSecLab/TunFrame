@@ -23,7 +23,9 @@ pipelines:
       device: replay0
       enable-defrag-ip: true
       chan-buffer-size: 65536
-    # kein transforms/filtering hier
+    transforms:
+      extract:
+        add-payload: true
     routing-policy:
       forward: ["console-output", "logfile-json"]
 
